@@ -39,6 +39,8 @@ MA_WINDOWS = (5, 20, 60, 120)
 UP, DOWN = "#E5383B", "#2D6BD8"
 MA_COLORS = ("#F59E0B", "#38BDF8", "#22A35A", "#9CA3AF")
 MACD_COLOR, SIGNAL_COLOR, DD_COLOR = "#F28C28", "#2E9E5B", "#7C5CFA"
+# 차트 칸 높이 비율 (위에서부터 가격, 거래량, MACD, OSC, 고점 대비 하락률)
+PANEL_HEIGHTS = (0.36, 0.13, 0.18, 0.15, 0.18)
 
 TIMEFRAMES = ["일봉", "주봉", "월봉"]
 LIVE_TIMEFRAMES = ["15분봉", "일봉", "주봉", "월봉"]  # 실시간 모드에서만 15분봉
@@ -235,11 +237,23 @@ def last_cross(ind):
 
 
 # [차트]
+def panel_domains(heights, gaps):
+    """칸 높이 비율과 칸 사이 간격(그림 전체 대비)으로 각 칸의 세로 범위를 위에서부터 계산해요."""
+    room, total = 1 - sum(gaps), sum(heights)
+    top, domains = 1.0, []
+    for i, h in enumerate(heights):
+        bottom = max(top - room * h / total, 0.0)
+        domains.append((bottom, top))
+        top = bottom - (gaps[i] if i < len(gaps) else 0)
+    return domains
+
+
 def build_figure(view, timeframe, params, interactive=False):
     """가격·거래량·MACD·OSC·고점 대비 하락률 5단 차트를 만들어요."""
     fast, slow, signal = params
     unit = BAR_UNIT[timeframe]
-    x_format = {"15분봉": "%m.%d %H:%M", "월봉": "%Y.%m"}.get(timeframe, "%y.%m.%d")
+    # 가로축 글씨: 15분봉은 날짜 아래 줄에 시간, 일·주봉은 날짜, 월봉은 연.월
+    x_format = {"15분봉": "%m.%d<br>%H:%M", "월봉": "%Y.%m"}.get(timeframe, "%y.%m.%d")
     x = view.index.strftime(x_format)
 
     ma_legend = " ".join(f"<span style='color:{c}'>{n}</span>" for n, c in zip(MA_WINDOWS, MA_COLORS))
@@ -252,14 +266,14 @@ def build_figure(view, timeframe, params, interactive=False):
         "고점 대비 하락률 (%)",
     )
     fig = make_subplots(
-        rows=5, cols=1, shared_xaxes=True, vertical_spacing=0.045,
-        row_heights=[0.36, 0.13, 0.18, 0.15, 0.18], subplot_titles=titles,
+        rows=5, cols=1, shared_xaxes=True, row_heights=list(PANEL_HEIGHTS), subplot_titles=titles,
     )
 
     # ① 캔들 + 이동평균
+    when = view.index.strftime(x_format.replace("<br>", " "))  # 캔들을 누르면 맨 윗줄에 날짜(시간)
     candle_text = [
-        f"시 {o:,.0f}<br>고 {h:,.0f}<br>저 {lo:,.0f}<br>종 {c:,.0f}"
-        for o, h, lo, c in zip(view["Open"], view["High"], view["Low"], view["Close"])
+        f"<b>{d}</b><br>시 {o:,.0f}<br>고 {h:,.0f}<br>저 {lo:,.0f}<br>종 {c:,.0f}"
+        for d, o, h, lo, c in zip(when, view["Open"], view["High"], view["Low"], view["Close"])
     ]
     fig.add_trace(
         go.Candlestick(
@@ -320,10 +334,19 @@ def build_figure(view, timeframe, params, interactive=False):
         fig.add_hline(y=0, line=dict(color="gray", width=1, dash="dot"), row=row, col=1)
 
     fig.update_layout(
-        height=1000, showlegend=False, hovermode="x unified", bargap=0.15,
+        height=1060, showlegend=False, hovermode="x unified", bargap=0.15,
         margin=dict(l=4, r=4, t=40, b=4), dragmode="pan" if interactive else False,
     )
-    fig.update_xaxes(type="category", nticks=6, showgrid=False, rangeslider_visible=False, tickangle=0)
+    fig.update_xaxes(type="category", nticks=6, showgrid=False, rangeslider_visible=False, tickangle=0,
+                     tickfont_size=11)
+    # 가격·거래량 칸 아래에도 날짜(15분봉은 날짜와 시간)를 보여 줘요. 글씨가 들어갈 만큼 그 칸들 아래를 벌려요.
+    label_gap = 0.072 if timeframe == "15분봉" else 0.058
+    domains = panel_domains(PANEL_HEIGHTS, (label_gap, label_gap, 0.042, 0.042))
+    for row, (bottom, top) in enumerate(domains, start=1):
+        fig.update_yaxes(domain=[bottom, top], row=row, col=1)
+        fig.layout.annotations[row - 1].y = top  # 칸 제목도 칸 위로 옮겨요
+    for row in (1, 2):
+        fig.update_xaxes(showticklabels=True, row=row, col=1)
     fig.update_yaxes(side="right", tickformat=",", hoverformat=",.0f")
     fig.update_yaxes(tickformat="~s", row=2, col=1)
     fig.update_yaxes(hoverformat=",.2f", row=3, col=1)
