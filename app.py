@@ -777,10 +777,8 @@ def pick_stock():
     return ss.current["code"], ss.current["name"], ss.current["market"]
 
 
-def show_summary(daily, ind, timeframe, source, peak_label, peak, peak_day, dd_now, price=None):
-    """맨 위 요약: 가격 + 네 가지 체크 카드."""
-    unit = BAR_UNIT[timeframe]
-    last, prev = ind.iloc[-1], ind.iloc[-2]
+def show_price(daily, price=None):
+    """종목 이름 아래 가격 한 줄."""
     if price:
         close = price["price"]
         base = price["base"] or daily["Close"].iloc[-2]
@@ -798,8 +796,13 @@ def show_summary(daily, ind, timeframe, source, peak_label, peak, peak_day, dd_n
         delta_color="red" if change > 0 else "blue" if change < 0 else "gray",
         delta_arrow="up" if change > 0 else "down" if change < 0 else "off",
     )
-    st.caption(f"{timeframe} 기준 지표 · 데이터: {source}")
 
+
+def show_cards(ind, timeframe, source, peak_label, peak, peak_day, dd_now):
+    """차트 아래 네 가지 체크 카드: MACD, MACD OSC, 거래량, 고점 대비."""
+    unit = BAR_UNIT[timeframe]
+    last, prev = ind.iloc[-1], ind.iloc[-2]
+    st.caption(f"{timeframe} 기준 지표 · 데이터: {source}")
     c1, c2 = st.columns(2)
     c3, c4 = st.columns(2)
     with c1:
@@ -848,7 +851,7 @@ def show_summary(daily, ind, timeframe, source, peak_label, peak, peak_day, dd_n
 
 
 def show_body(code, daily, source, timeframe, live, peak_label, params, interactive):
-    """가격·카드·차트. 실시간 모드의 장중에는 이 부분만 몇 초마다 새로 그려요."""
+    """가격 → 차트 → 체크 카드 순서로 보여 줘요. 실시간 모드의 장중에는 이 부분만 몇 초마다 새로 그려요."""
     fast, slow, signal = params
     price = None
     if live:
@@ -888,7 +891,7 @@ def show_body(code, daily, source, timeframe, live, peak_label, params, interact
     else:
         ind["DD"] = dd.reindex(ind.index)
 
-    show_summary(daily, ind, timeframe, source, peak_label, peak, peak_day, float(dd.iloc[-1]), price)
+    show_price(daily, price)
 
     if timeframe == "15분봉":
         period = st.segmented_control(
@@ -908,6 +911,7 @@ def show_body(code, daily, source, timeframe, live, peak_label, params, interact
     fig = build_figure(view, timeframe, params, interactive)
     st.plotly_chart(fig, config={"displayModeBar": interactive, "scrollZoom": interactive, "displaylogo": False})
 
+    show_cards(ind, timeframe, source, peak_label, peak, peak_day, float(dd.iloc[-1]))
     st.caption(
         "지표는 과거 가격으로 계산한 참고값이에요. 매매 판단과 책임은 본인에게 있어요.  \n"
         "데이터 출처에 따라 증권사 앱 시세(특히 NXT 시간외까지 합친 통합시세)와 값이 조금 다를 수 있고, "
@@ -932,6 +936,8 @@ def main():
         st.session_state.timeframe = "일봉"
     timeframe = st.segmented_control("봉 단위", timeframes, required=True, key="timeframe") or "일봉"
 
+    # 종목 이름·가격·차트·카드가 들어갈 자리를 먼저 잡아 두고, 설정은 그 아래(맨 밑)에 둬요.
+    main_area = st.container()
     with st.expander("설정"):
         peak_label = st.selectbox("고점 기준 기간", list(PEAK_WINDOWS), index=len(PEAK_WINDOWS) - 1)
         c1, c2, c3 = st.columns(3)
@@ -946,30 +952,32 @@ def main():
         if st.button("시세 다시 받기"):
             for cached in (load_prices, kis_price, kis_daily_recent, kis_today_minutes):
                 cached.clear()
-    if fast >= slow:
-        st.warning("MACD 단기 기간은 장기 기간보다 짧아야 해서 기본값(12, 26)으로 계산했어요.")
-        fast, slow = MACD_FAST, MACD_SLOW
 
-    with st.spinner("시세 불러오는 중..."):
-        try:
-            daily, source = load_prices(code, market)
-        except Exception as e:
-            st.error(f"{name}({code}) 시세를 받아오지 못했어요. 코드를 확인하거나 잠시 뒤 다시 열어 주세요.")
-            with st.expander("자세한 오류 내용"):
-                st.code(str(e))
-            return
+    with main_area:
+        if fast >= slow:
+            st.warning("MACD 단기 기간은 장기 기간보다 짧아야 해서 기본값(12, 26)으로 계산했어요.")
+            fast, slow = MACD_FAST, MACD_SLOW
 
-    st.subheader(f"{name} ({code})")
-    if code in st.session_state.watchlist.values():
-        st.button("☆ 관심종목에서 빼기", on_click=remove_current, key="watchlist_remove")
-    else:
-        st.button("⭐ 관심종목에 추가", on_click=add_current, key="watchlist_add", type="primary")
+        with st.spinner("시세 불러오는 중..."):
+            try:
+                daily, source = load_prices(code, market)
+            except Exception as e:
+                st.error(f"{name}({code}) 시세를 받아오지 못했어요. 코드를 확인하거나 잠시 뒤 다시 열어 주세요.")
+                with st.expander("자세한 오류 내용"):
+                    st.code(str(e))
+                return
 
-    refresh = REFRESH_SECONDS if live and market_hours() else None
-    if refresh:
-        st.caption(f"🔴 실시간 · 장중에는 {refresh}초마다 저절로 새로 받아요")
-    body = st.fragment(show_body, run_every=refresh)
-    body(code, daily, source, timeframe, live, peak_label, (fast, slow, signal), interactive)
+        st.subheader(f"{name} ({code})")
+        if code in st.session_state.watchlist.values():
+            st.button("☆ 관심종목에서 빼기", on_click=remove_current, key="watchlist_remove")
+        else:
+            st.button("⭐ 관심종목에 추가", on_click=add_current, key="watchlist_add", type="primary")
+
+        refresh = REFRESH_SECONDS if live and market_hours() else None
+        if refresh:
+            st.caption(f"🔴 실시간 · 장중에는 {refresh}초마다 저절로 새로 받아요")
+        body = st.fragment(show_body, run_every=refresh)
+        body(code, daily, source, timeframe, live, peak_label, (fast, slow, signal), interactive)
 
     # 다른 관심종목 시세를 미리 받아 둬서, 버튼을 누르면 바로 바뀌게 해요
     for other in st.session_state.watchlist.values():
