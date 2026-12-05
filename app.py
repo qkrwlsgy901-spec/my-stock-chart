@@ -850,8 +850,8 @@ def show_cards(ind, timeframe, source, peak_label, peak, peak_day, dd_now):
         st.caption(f"최고가 날짜 {peak_day:%Y-%m-%d}")
 
 
-def show_body(code, daily, source, timeframe, live, peak_label, params, interactive):
-    """가격 → 차트 → 체크 카드 순서로 보여 줘요. 실시간 모드의 장중에는 이 부분만 몇 초마다 새로 그려요."""
+def show_body(code, daily, source, live, peak_label, params, interactive):
+    """가격 → 봉 단위 → 차트 → 체크 카드 순서로 보여 줘요. 실시간 모드의 장중에는 이 부분만 몇 초마다 새로 그려요."""
     fast, slow, signal = params
     price = None
     if live:
@@ -862,6 +862,16 @@ def show_body(code, daily, source, timeframe, live, peak_label, params, interact
         except Exception as e:
             st.warning(f"실시간 시세를 받지 못해 일봉 데이터로 보여줘요. ({e})")
             price = None
+    if len(daily) < 3:
+        st.warning("데이터가 너무 적어서 지표를 계산할 수 없어요.")
+        return
+    show_price(daily, price)
+
+    # 봉 단위는 가격 바로 아래에 둬요. 여기서 바꾸면 이 부분만 다시 그려서 금방 바뀌어요.
+    timeframes = LIVE_TIMEFRAMES if live else TIMEFRAMES
+    if st.session_state.get("timeframe") not in timeframes:
+        st.session_state.timeframe = "일봉"
+    timeframe = st.segmented_control("봉 단위", timeframes, required=True, key="timeframe") or "일봉"
     if timeframe == "15분봉" and price is None:
         st.info("15분봉은 실시간 시세가 연결됐을 때만 볼 수 있어서 일봉으로 보여줘요.")
         timeframe = "일봉"
@@ -890,8 +900,6 @@ def show_body(code, daily, source, timeframe, live, peak_label, params, interact
         ind["DD"] = (ind["Close"] / running_peak - 1.0) * 100
     else:
         ind["DD"] = dd.reindex(ind.index)
-
-    show_price(daily, price)
 
     if timeframe == "15분봉":
         period = st.segmented_control(
@@ -930,11 +938,6 @@ def main():
         return
     code, name, market = target
     live = kis_config() is not None
-
-    timeframes = LIVE_TIMEFRAMES if live else TIMEFRAMES
-    if st.session_state.timeframe not in timeframes:
-        st.session_state.timeframe = "일봉"
-    timeframe = st.segmented_control("봉 단위", timeframes, required=True, key="timeframe") or "일봉"
 
     # 종목 이름·가격·차트·카드가 들어갈 자리를 먼저 잡아 두고, 설정은 그 아래(맨 밑)에 둬요.
     main_area = st.container()
@@ -977,7 +980,7 @@ def main():
         if refresh:
             st.caption(f"🔴 실시간 · 장중에는 {refresh}초마다 저절로 새로 받아요")
         body = st.fragment(show_body, run_every=refresh)
-        body(code, daily, source, timeframe, live, peak_label, (fast, slow, signal), interactive)
+        body(code, daily, source, live, peak_label, (fast, slow, signal), interactive)
 
     # 다른 관심종목 시세를 미리 받아 둬서, 버튼을 누르면 바로 바뀌게 해요
     for other in st.session_state.watchlist.values():
