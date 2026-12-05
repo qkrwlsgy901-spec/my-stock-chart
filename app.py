@@ -2,7 +2,7 @@
 
 [관심종목] 화면: 트레이딩뷰 왓치리스트처럼 그룹별 표(현재가·대비·등락률·거래량). 종목을 누르면 차트로 넘어가요.
 [차트] 화면: 종목 하나를 아래 다섯 칸으로 보여줘요.
-1) 캔들 + 이동평균(5·20·60·120)
+1) 캔들 + 이동평균(5·20·60·120) + 일목구름
 2) 거래량
 3) MACD · 시그널
 4) MACD OSC
@@ -120,6 +120,11 @@ MA_WINDOWS = (5, 20, 60, 120)
 UP, DOWN = "#E5383B", "#2D6BD8"
 MA_COLORS = ("#F59E0B", "#38BDF8", "#22A35A", "#9CA3AF")
 MACD_COLOR, SIGNAL_COLOR, DD_COLOR = "#F28C28", "#2E9E5B", "#7C5CFA"
+# 일목균형표 구름: 전환선 9, 기준선 26, 선행스팬2 52 (증권사·트레이딩뷰 기본값)
+ICHIMOKU = (9, 26, 52)
+CLOUD_SHIFT = ICHIMOKU[1] - 1  # 선행스팬은 이번 봉을 1로 세어 26봉째 자리에 그려요(트레이딩뷰와 같아요)
+CLOUD_UP, CLOUD_DOWN = "rgba(229, 56, 59, 0.16)", "rgba(45, 107, 216, 0.16)"  # 양운 빨강, 음운 파랑
+SPAN_A_COLOR, SPAN_B_COLOR = "rgba(229, 56, 59, 0.6)", "rgba(45, 107, 216, 0.6)"  # 선행스팬1, 선행스팬2
 # 차트 칸 높이 비율 (위에서부터 가격, 거래량, MACD, OSC, 고점 대비 하락률)
 PANEL_HEIGHTS = (0.36, 0.13, 0.18, 0.15, 0.18)
 
@@ -368,12 +373,24 @@ def to_timeframe(daily, timeframe):
     return out
 
 
+def mid_price(df, n):
+    """n봉 동안의 (최고가 + 최저가) / 2. 일목균형표의 기본 계산이에요."""
+    return (df["High"].rolling(n).max() + df["Low"].rolling(n).min()) / 2
+
+
 def add_indicators(df, fast=MACD_FAST, slow=MACD_SLOW, signal=MACD_SIGNAL):
-    """이동평균, MACD, 시그널, OSC, 거래량 평균, 골든·데드크로스 표시를 붙여요."""
+    """이동평균, 일목구름, MACD, 시그널, OSC, 거래량 평균, 골든·데드크로스 표시를 붙여요."""
     out = df.copy()
     close = out["Close"]
     for n in MA_WINDOWS:
         out[f"MA{n}"] = close.rolling(n).mean()
+
+    # 일목균형표 구름: 선행스팬1 = (전환선 + 기준선) / 2, 선행스팬2 = 52봉 (최고가 + 최저가) / 2
+    tenkan_n, kijun_n, span_b_n = ICHIMOKU
+    out["CloudA"] = (mid_price(out, tenkan_n) + mid_price(out, kijun_n)) / 2  # 이 봉에서 계산한 값
+    out["CloudB"] = mid_price(out, span_b_n)
+    out["SpanA"] = out["CloudA"].shift(CLOUD_SHIFT)  # 이 봉 자리에 그려지는 구름(25봉 전에 계산한 값)
+    out["SpanB"] = out["CloudB"].shift(CLOUD_SHIFT)
 
     # EMA(N): 이번 봉 EMA = 종가 × k + 직전 EMA × (1 − k), k = 2 / (N + 1)
     ema_fast = close.ewm(span=fast, adjust=False).mean()
@@ -476,17 +493,86 @@ def panel_domains(heights, gaps):
     return domains
 
 
-def build_figure(view, timeframe, params, interactive=False, decimals=0):
-    """가격·거래량·MACD·OSC·고점 대비 하락률 5단 차트를 만들어요. decimals는 가격 소수 자리."""
+def future_index(index, timeframe, count):
+    """구름을 미리 그릴 자리(마지막 봉 다음 count개)의 날짜·시간. 휴장일은 모르니 평일만 세요."""
+    last = index[-1]
+    if timeframe == "15분봉":
+        recent = index[index >= last - pd.Timedelta(days=7)]
+        slots = sorted({(t.hour, t.minute) for t in recent})  # 최근 봉들에 나온 시각들(장 시간)
+        day = last.normalize()
+        out = [day + pd.Timedelta(hours=h, minutes=m) for h, m in slots if (h, m) > (last.hour, last.minute)]
+        while len(out) < count:
+            day += pd.Timedelta(days=1)
+            if day.weekday() < 5:
+                out += [day + pd.Timedelta(hours=h, minutes=m) for h, m in slots]
+        return pd.DatetimeIndex(out[:count])
+    if timeframe == "일봉":
+        return pd.bdate_range(last + pd.Timedelta(days=1), periods=count)
+    if timeframe == "주봉":  # 주봉 날짜는 그 주의 마지막 거래일이라, 다음 주 금요일부터 세요
+        week_end = last + pd.Timedelta(days=(4 - last.weekday()) % 7)
+        return pd.DatetimeIndex([week_end + pd.Timedelta(weeks=k) for k in range(1, count + 1)])
+    month_end = last + pd.offsets.MonthEnd(0)  # 월봉: 이번 달 말일 다음 달부터
+    return pd.DatetimeIndex([month_end + pd.offsets.MonthEnd(k) for k in range(1, count + 1)])
+
+
+def cloud_values(view, count=CLOUD_SHIFT):
+    """차트에 그릴 선행스팬1·2 값. 보이는 봉 수 + 앞으로 미리 그릴 count칸 길이예요."""
+    def one(col_now, col_raw):
+        future = np.full(count, np.nan)
+        raw = view[col_raw].to_numpy(float)[-count:]  # 마지막 count개 봉에서 계산한 값이 앞으로 그려져요
+        future[count - len(raw):] = raw
+        return np.concatenate([view[col_now].to_numpy(float), future])
+
+    return one("SpanA", "CloudA"), one("SpanB", "CloudB")
+
+
+def cloud_paths(span_a, span_b):
+    """선행스팬1·2 사이를 칠할 조각들. 두 선이 엇갈리는 점에서 잘라 양운·음운 색을 바꿔요.
+    가로 자리는 가로축 칸 번호(0, 1, 2…)예요. 돌려주는 값: [(SVG 경로, 양운인지), ...]"""
+    pieces = []
+    top, bottom, up = [], [], None  # 지금 조각의 선행스팬1 점들, 선행스팬2 점들, 양운인지
+
+    def close_piece():
+        if len(top) >= 2:
+            points = top + bottom[::-1]
+            pieces.append(("M " + " L ".join(f"{x:.3f},{y:.10g}" for x, y in points) + " Z", up))
+
+    for i, (a, b) in enumerate(zip(span_a, span_b)):
+        if not (np.isfinite(a) and np.isfinite(b)):
+            close_piece()
+            top, bottom, up = [], [], None
+            continue
+        now_up = bool(a >= b)
+        if up is not None and now_up != up:  # 직전 봉과 이 봉 사이에서 두 선이 만나요
+            a0, b0 = top[-1][1], bottom[-1][1]
+            t = (a0 - b0) / ((a0 - b0) - (a - b))
+            cross = (i - 1 + t, a0 + t * (a - a0))
+            top.append(cross)
+            bottom.append(cross)
+            close_piece()
+            top, bottom = [cross], [cross]
+        top.append((i, float(a)))
+        bottom.append((i, float(b)))
+        up = now_up
+    close_piece()
+    return pieces
+
+
+def build_figure(view, timeframe, params, interactive=False, decimals=0, cloud=False):
+    """가격·거래량·MACD·OSC·고점 대비 하락률 5단 차트를 만들어요. decimals는 가격 소수 자리, cloud는 일목구름."""
     fast, slow, signal = params
     unit = BAR_UNIT[timeframe]
     # 가로축 글씨: 15분봉은 날짜 아래 줄에 시간, 일·주봉은 날짜, 월봉은 연.월
     x_format = {"15분봉": "%m.%d<br>%H:%M", "월봉": "%Y.%m"}.get(timeframe, "%y.%m.%d")
     x = view.index.strftime(x_format)
+    labels = list(x)
+    # 구름은 가로축 칸 번호로 그려요. 날짜 글씨가 겹치는 칸이 있으면 번호가 어긋나서 그리지 않아요.
+    cloud = cloud and len(set(labels)) == len(labels)
 
     ma_legend = " ".join(f"<span style='color:{c}'>{n}</span>" for n, c in zip(MA_WINDOWS, MA_COLORS))
+    cloud_legend = " · <span style='color:#888'>일목구름</span>" if cloud else ""
     titles = (
-        f"가격 · 이동평균 {ma_legend}",
+        f"가격 · 이동평균 {ma_legend}{cloud_legend}",
         f"거래량 · <span style='color:#888'>20{unit} 평균선</span>",
         f"<span style='color:{MACD_COLOR}'>MACD({fast},{slow})</span> · "
         f"<span style='color:{SIGNAL_COLOR}'>Signal({signal})</span> · ▲골든 ▼데드",
@@ -497,7 +583,19 @@ def build_figure(view, timeframe, params, interactive=False, decimals=0):
         rows=5, cols=1, shared_xaxes=True, row_heights=list(PANEL_HEIGHTS), subplot_titles=titles,
     )
 
-    # ① 캔들 + 이동평균
+    # ① 일목구름(맨 밑에 깔아요) + 캔들 + 이동평균
+    if cloud:
+        future = list(future_index(view.index, timeframe, CLOUD_SHIFT).strftime(x_format))
+        span_a, span_b = cloud_values(view)
+        for path, up in cloud_paths(span_a, span_b):
+            fig.add_shape(type="path", path=path, fillcolor=CLOUD_UP if up else CLOUD_DOWN,
+                          line=dict(width=0), layer="below", row=1, col=1)
+        for y, color, name in ((span_a, SPAN_A_COLOR, "선행스팬1"), (span_b, SPAN_B_COLOR, "선행스팬2")):
+            fig.add_trace(
+                go.Scatter(x=labels + future, y=y, mode="lines", line=dict(color=color, width=0.8),
+                           name=name, hoverinfo="skip"),
+                row=1, col=1,
+            )
     when = view.index.strftime(x_format.replace("<br>", " "))  # 캔들을 누르면 맨 윗줄에 날짜(시간)
     candle_text = [
         f"<b>{d}</b><br>시 {o:,.{decimals}f}<br>고 {h:,.{decimals}f}<br>저 {lo:,.{decimals}f}<br>종 {c:,.{decimals}f}"
@@ -1614,7 +1712,7 @@ def show_cards(item, ind, timeframe, source, peak_label, peak, peak_day, dd_now)
         st.caption(f"최고가 날짜 {peak_day:%Y-%m-%d}")
 
 
-def show_body(item, daily, source, live, peak_label, params, interactive):
+def show_body(item, daily, source, live, peak_label, params, interactive, cloud=True):
     """가격 → 봉 단위 → 차트 → 체크 카드 순서로 보여 줘요. 실시간 모드의 거래 시간에는 이 부분만 몇 초마다 새로 그려요."""
     fast, slow, signal = params
     kind, sym = item["kind"], item["sym"]
@@ -1691,7 +1789,7 @@ def show_body(item, daily, source, live, peak_label, params, interactive):
         view = ind.tail(2)
 
     decimals = price_decimals(item, float(view["Close"].iloc[-1]))
-    fig = build_figure(view, timeframe, params, interactive, decimals=decimals)
+    fig = build_figure(view, timeframe, params, interactive, decimals=decimals, cloud=cloud)
     st.plotly_chart(fig, config={"displayModeBar": interactive, "scrollZoom": interactive, "displaylogo": False})
 
     show_cards(item, ind, timeframe, source, peak_label, peak, peak_day, float(dd.iloc[-1]))
@@ -1739,6 +1837,13 @@ def chart_view(live):
         fast = int(c1.number_input("MACD 단기", min_value=2, max_value=60, value=MACD_FAST, key="macd_fast", persist_state="session"))
         slow = int(c2.number_input("MACD 장기", min_value=3, max_value=120, value=MACD_SLOW, key="macd_slow", persist_state="session"))
         signal = int(c3.number_input("시그널", min_value=2, max_value=60, value=MACD_SIGNAL, key="macd_signal", persist_state="session"))
+        cloud = st.toggle(
+            "일목구름 보기",
+            value=True,
+            key="show_cloud",
+            persist_state="session",
+            help="가격 차트에 일목균형표 구름(선행스팬1·2 사이)을 그려요. 빨강은 양운, 파랑은 음운이고 26봉 앞까지 미리 그려져요.",
+        )
         interactive = st.toggle(
             "차트 확대·이동 켜기",
             value=False,
@@ -1774,7 +1879,7 @@ def chart_view(live):
         if refresh:
             st.caption(f"🔴 실시간 · {refresh}초마다 저절로 새로 받아요")
         body = st.fragment(show_body, run_every=refresh)
-        body(item, daily, source, live, peak_label, (fast, slow, signal), interactive)
+        body(item, daily, source, live, peak_label, (fast, slow, signal), interactive, cloud)
 
 
 def main():
