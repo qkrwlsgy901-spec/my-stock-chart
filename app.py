@@ -14,11 +14,14 @@
 
 import json
 import re
-from datetime import date, timedelta
+import time
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 from plotly.subplots import make_subplots
 
@@ -38,9 +41,11 @@ MA_COLORS = ("#F59E0B", "#38BDF8", "#22A35A", "#9CA3AF")
 MACD_COLOR, SIGNAL_COLOR, DD_COLOR = "#F28C28", "#2E9E5B", "#7C5CFA"
 
 TIMEFRAMES = ["일봉", "주봉", "월봉"]
-BAR_UNIT = {"일봉": "일", "주봉": "주", "월봉": "개월"}
+LIVE_TIMEFRAMES = ["15분봉", "일봉", "주봉", "월봉"]  # 실시간 모드에서만 15분봉
+BAR_UNIT = {"15분봉": "봉", "일봉": "일", "주봉": "주", "월봉": "개월"}
 PERIODS = {"3개월": 3, "6개월": 6, "1년": 12, "2년": 24, "3년": 36}
-DEFAULT_PERIOD = {"일봉": "6개월", "주봉": "2년", "월봉": "3년"}
+MINUTE_PERIODS = {"1일": 1, "2일": 2, "3일": 3, "5일": 5}
+DEFAULT_PERIOD = {"15분봉": "2일", "일봉": "6개월", "주봉": "2년", "월봉": "3년"}
 PEAK_WINDOWS = {"1개월": 21, "3개월": 63, "6개월": 126, "1년(52주)": 250}  # 거래일 수
 HISTORY_YEARS = 10  # 지표를 정확하게 계산하려고 넉넉히 받아요
 LISTING_CACHE_URL = (
@@ -234,7 +239,8 @@ def build_figure(view, timeframe, params, interactive=False):
     """가격·거래량·MACD·OSC·고점 대비 하락률 5단 차트를 만들어요."""
     fast, slow, signal = params
     unit = BAR_UNIT[timeframe]
-    x = view.index.strftime("%Y.%m" if timeframe == "월봉" else "%y.%m.%d")
+    x_format = {"15분봉": "%m.%d %H:%M", "월봉": "%Y.%m"}.get(timeframe, "%y.%m.%d")
+    x = view.index.strftime(x_format)
 
     ma_legend = " ".join(f"<span style='color:{c}'>{n}</span>" for n, c in zip(MA_WINDOWS, MA_COLORS))
     titles = (
@@ -327,6 +333,244 @@ def build_figure(view, timeframe, params, interactive=False):
     return fig
 
 
+# [실시간 시세: 한국투자증권 Open API]
+# Streamlit 앱 설정의 Secrets 칸에 아래처럼 넣으면 실시간 모드가 켜져요. 키는 코드나 GitHub에 절대 넣지 마세요.
+#   [kis]
+#   app_key = "발급받은 App Key"
+#   app_secret = "발급받은 App Secret"
+#   env = "real"  # 모의투자 키라면 "demo"
+# 이 앱은 시세 조회만 해요. 주문하는 기능은 넣지 않았어요.
+KST = ZoneInfo("Asia/Seoul")
+KIS_URL = {"real": "https://openapi.koreainvestment.com:9443", "demo": "https://openapivts.koreainvestment.com:29443"}
+REFRESH_SECONDS = 10  # 장중 자동 새로고침 간격(초)
+MINUTE_DAYS = 5  # 15분봉 계산에 쓰는 최근 거래일 수
+
+
+def kis_config():
+    """Secrets에 한국투자증권 키가 있으면 설정을, 없으면 None을 돌려줘요."""
+    try:
+        sec = st.secrets["kis"]
+        key, secret = str(sec["app_key"]).strip(), str(sec["app_secret"]).strip()
+        env = str(sec.get("env", "real")).strip().lower()
+    except Exception:
+        return None
+    if not key or not secret:
+        return None
+    return {"key": key, "secret": secret, "env": "demo" if env in ("demo", "paper", "vps") else "real"}
+
+
+@st.cache_resource(ttl=60 * 60 * 20, show_spinner=False)
+def kis_token(env, key, secret):
+    """접근 토큰(하루 유효)을 받아 20시간 동안 다시 써요. 새로 받을 때 증권사 알림톡이 올 수 있어요."""
+    res = requests.post(
+        KIS_URL[env] + "/oauth2/tokenP",
+        json={"grant_type": "client_credentials", "appkey": key, "appsecret": secret},
+        headers={"content-type": "application/json"},
+        timeout=10,
+    )
+    try:
+        body = res.json()
+    except ValueError:
+        body = {}
+    if res.status_code != 200 or not body.get("access_token"):
+        reason = body.get("error_description") or body.get("msg1") or ""
+        raise RuntimeError(f"토큰 발급 실패 ({res.status_code}) {reason}".strip())
+    return body["access_token"]
+
+
+def kis_get(path, tr_id, params):
+    """시세 조회 API를 불러요. 초당 호출 한도에 걸리면 잠깐 쉬었다가 다시 시도해요."""
+    cfg = kis_config()
+    if cfg is None:
+        raise RuntimeError("한국투자증권 키가 설정되어 있지 않아요")
+    for attempt in range(3):
+        headers = {
+            "content-type": "application/json; charset=utf-8",
+            "authorization": "Bearer " + kis_token(cfg["env"], cfg["key"], cfg["secret"]),
+            "appkey": cfg["key"],
+            "appsecret": cfg["secret"],
+            "tr_id": tr_id,
+            "custtype": "P",
+            "tr_cont": "",
+        }
+        res = requests.get(KIS_URL[cfg["env"]] + path, headers=headers, params=params, timeout=10)
+        try:
+            body = res.json()
+        except ValueError:
+            body = {}
+        if body.get("rt_cd") == "0":
+            return body
+        msg_cd = body.get("msg_cd", "")
+        if msg_cd == "EGW00201":  # 초당 호출 한도 초과
+            time.sleep(0.5 * (attempt + 1))
+            continue
+        if msg_cd in ("EGW00121", "EGW00123"):  # 토큰이 만료됐거나 잘못됨 → 새로 받기
+            kis_token.clear()
+            continue
+        raise RuntimeError(f"{msg_cd or res.status_code} {str(body.get('msg1', '')).strip()}".strip())
+    raise RuntimeError("한국투자증권 API 호출이 계속 실패했어요")
+
+
+def _num(row, key):
+    try:
+        return float(str(row.get(key) or 0).replace(",", ""))
+    except ValueError:
+        return 0.0
+
+
+@st.cache_data(ttl=3, show_spinner=False)
+def kis_price(code):
+    """현재가. 통합(KRX+NXT) 시세를 먼저 시도하고, 안 되면 KRX 시세를 써요."""
+    error = None
+    for market in ("UN", "J"):
+        try:
+            body = kis_get(
+                "/uapi/domestic-stock/v1/quotations/inquire-price",
+                "FHKST01010100",
+                {"FID_COND_MRKT_DIV_CODE": market, "FID_INPUT_ISCD": code},
+            )
+        except RuntimeError as e:
+            error = e
+            continue
+        out = body.get("output") or {}
+        price = _num(out, "stck_prpr")
+        if price <= 0:
+            continue
+        return {
+            "price": price,
+            "base": _num(out, "stck_sdpr"),  # 전일 기준가
+            "volume": _num(out, "acml_vol"),
+            "market": market,
+            "time": datetime.now(KST).strftime("%H:%M:%S"),
+        }
+    raise RuntimeError(str(error) if error else "현재가를 받지 못했어요")
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def kis_daily_recent(code, market):
+    """최근 2주 일봉(오늘 포함). 일봉 차트의 마지막 며칠을 실시간 값으로 바꾸는 데 써요."""
+    today = datetime.now(KST).date()
+    body = kis_get(
+        "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
+        "FHKST03010100",
+        {
+            "FID_COND_MRKT_DIV_CODE": market,
+            "FID_INPUT_ISCD": code,
+            "FID_INPUT_DATE_1": (today - timedelta(days=14)).strftime("%Y%m%d"),
+            "FID_INPUT_DATE_2": today.strftime("%Y%m%d"),
+            "FID_PERIOD_DIV_CODE": "D",
+            "FID_ORG_ADJ_PRC": "0",
+        },
+    )
+    rows = [r for r in (body.get("output2") or []) if r.get("stck_bsop_date")]
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(
+        {
+            "Open": [_num(r, "stck_oprc") for r in rows],
+            "High": [_num(r, "stck_hgpr") for r in rows],
+            "Low": [_num(r, "stck_lwpr") for r in rows],
+            "Close": [_num(r, "stck_clpr") for r in rows],
+            "Volume": [_num(r, "acml_vol") for r in rows],
+        },
+        index=pd.to_datetime([r["stck_bsop_date"] for r in rows], format="%Y%m%d"),
+    )
+    return clean_ohlcv(df)
+
+
+def merge_live_daily(daily, recent):
+    """기존 일봉의 마지막 며칠을 한국투자증권 일봉 값으로 바꿔요(오늘 봉은 장중에 계속 바뀌어요)."""
+    if recent is None or recent.empty:
+        return daily
+    out = daily.copy()
+    cols = ["Open", "High", "Low", "Close", "Volume"]
+    for day, row in recent.iterrows():
+        out.loc[day, cols] = row[cols].to_numpy()
+    return out.sort_index()
+
+
+def kis_minutes_of_day(code, day, market):
+    """하루치 1분봉. day는 'YYYYMMDD'. 120개씩 시간을 거슬러 올라가며 받아요."""
+    rows, hour = [], "200000"
+    for _ in range(8):
+        body = kis_get(
+            "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice",
+            "FHKST03010230",
+            {
+                "FID_COND_MRKT_DIV_CODE": market,
+                "FID_INPUT_ISCD": code,
+                "FID_INPUT_HOUR_1": hour,
+                "FID_INPUT_DATE_1": day,
+                "FID_PW_DATA_INCU_YN": "Y",
+                "FID_FAKE_TICK_INCU_YN": "",
+            },
+        )
+        out = [r for r in (body.get("output2") or []) if r.get("stck_cntg_hour")]
+        same_day = [r for r in out if str(r.get("stck_bsop_date") or day) == day]
+        rows.extend(same_day)
+        if not same_day or len(same_day) < len(out) or len(out) < 120:
+            break
+        earliest = min(r["stck_cntg_hour"] for r in same_day)
+        if earliest <= "080000":
+            break
+        hour = earliest
+        time.sleep(0.07)
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(
+        {
+            "Open": [_num(r, "stck_oprc") for r in rows],
+            "High": [_num(r, "stck_hgpr") for r in rows],
+            "Low": [_num(r, "stck_lwpr") for r in rows],
+            "Close": [_num(r, "stck_prpr") for r in rows],
+            "Volume": [_num(r, "cntg_vol") for r in rows],
+        },
+        index=pd.to_datetime([day + r["stck_cntg_hour"] for r in rows], format="%Y%m%d%H%M%S"),
+    )
+    df = df[~df.index.duplicated(keep="first")].sort_index()
+    return df[df["Close"] > 0]
+
+
+@st.cache_data(ttl=60 * 60 * 12, show_spinner=False)
+def kis_past_minutes(code, day, market):
+    return kis_minutes_of_day(code, day, market)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def kis_today_minutes(code, day, market):
+    return kis_minutes_of_day(code, day, market)
+
+
+def kis_recent_minutes(code, market):
+    """최근 거래일 며칠치 1분봉을 이어 붙여요. 지난 날짜는 12시간, 오늘은 30초 동안 다시 받지 않아요."""
+    today = datetime.now(KST).date()
+    frames, day = [], today
+    for _ in range(12):
+        if len(frames) >= MINUTE_DAYS:
+            break
+        if day.weekday() < 5:
+            key = day.strftime("%Y%m%d")
+            df = kis_today_minutes(code, key, market) if day == today else kis_past_minutes(code, key, market)
+            if not df.empty:
+                frames.append(df)
+        day -= timedelta(days=1)
+    return pd.concat(frames[::-1]).sort_index() if frames else pd.DataFrame()
+
+
+def to_minutes(df, minutes=15):
+    """1분봉을 n분봉으로 묶어요."""
+    if df.empty:
+        return df
+    agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    return df.resample(f"{minutes}min", label="left", closed="left").agg(agg).dropna(subset=["Close"])
+
+
+def market_hours():
+    """평일 08:00~20:00(KRX + NXT 거래 시간)인지."""
+    now = datetime.now(KST)
+    return now.weekday() < 5 and 8 <= now.hour < 20
+
+
 # [화면 구성]
 # 관심종목은 이 기기의 브라우저(localStorage)에 저장해요. 앱을 닫았다 열어도 그대로 남아 있어요.
 STORE_JS = """
@@ -362,6 +606,8 @@ def init_state():
         ss.pick = ss.current["name"] if ss.current else None
     if "query" not in ss:
         ss.query = ""
+    if "timeframe" not in ss:
+        ss.timeframe = "일봉"
 
 
 def sync_watchlist():
@@ -508,21 +754,22 @@ def pick_stock():
     return ss.current["code"], ss.current["name"], ss.current["market"]
 
 
-def show_summary(name, code, daily, ind, timeframe, source, peak_label, peak, peak_day, dd_now):
+def show_summary(daily, ind, timeframe, source, peak_label, peak, peak_day, dd_now, price=None):
     """맨 위 요약: 가격 + 네 가지 체크 카드."""
     unit = BAR_UNIT[timeframe]
     last, prev = ind.iloc[-1], ind.iloc[-2]
-    close, prev_close = daily["Close"].iloc[-1], daily["Close"].iloc[-2]
-    change = close - prev_close
-    pct = change / prev_close * 100
-
-    st.subheader(f"{name} ({code})")
-    if code in st.session_state.watchlist.values():
-        st.button("☆ 관심종목에서 빼기", on_click=remove_current, key="watchlist_remove")
+    if price:
+        close = price["price"]
+        base = price["base"] or daily["Close"].iloc[-2]
+        label = f"실시간 · {price['time']}"
     else:
-        st.button("⭐ 관심종목에 추가", on_click=add_current, key="watchlist_add", type="primary")
+        close, base = daily["Close"].iloc[-1], daily["Close"].iloc[-2]
+        label = f"{daily.index[-1]:%Y-%m-%d} 기준"
+    change = close - base
+    pct = change / base * 100
+
     st.metric(
-        f"{daily.index[-1]:%Y-%m-%d} 기준",
+        label,
         f"{close:,.0f}원",
         delta=f"{change:+,.0f}원 ({pct:+.2f}%)",
         delta_color="red" if change > 0 else "blue" if change < 0 else "gray",
@@ -577,6 +824,74 @@ def show_summary(name, code, daily, ind, timeframe, source, peak_label, peak, pe
         st.caption(f"최고가 날짜 {peak_day:%Y-%m-%d}")
 
 
+def show_body(code, daily, source, timeframe, live, peak_label, params, interactive):
+    """가격·카드·차트. 실시간 모드의 장중에는 이 부분만 몇 초마다 새로 그려요."""
+    fast, slow, signal = params
+    price = None
+    if live:
+        try:
+            price = kis_price(code)
+            daily = merge_live_daily(daily, kis_daily_recent(code, price["market"]))
+            source = "한국투자증권 실시간 + " + source
+        except Exception as e:
+            st.warning(f"실시간 시세를 받지 못해 일봉 데이터로 보여줘요. ({e})")
+            price = None
+    if timeframe == "15분봉" and price is None:
+        st.info("15분봉은 실시간 시세가 연결됐을 때만 볼 수 있어서 일봉으로 보여줘요.")
+        timeframe = "일봉"
+
+    if timeframe == "15분봉":
+        try:
+            bars = to_minutes(kis_recent_minutes(code, price["market"]), 15)
+        except Exception as e:
+            st.warning(f"15분봉을 받지 못했어요. ({e})")
+            return
+        if len(bars) < 3:
+            st.info("15분봉 데이터가 아직 충분하지 않아요.")
+            return
+        ind = add_indicators(bars, fast, slow, signal)
+    else:
+        ind = add_indicators(to_timeframe(daily, timeframe), fast, slow, signal)
+    if len(ind) < 3 or len(daily) < 3:
+        st.warning("데이터가 너무 적어서 지표를 계산할 수 없어요.")
+        return
+    if len(ind) < slow + signal:
+        st.info("데이터가 짧아서 MACD가 아직 부정확할 수 있어요.")
+
+    dd, peak, peak_day = drawdown_from_peak(daily, PEAK_WINDOWS[peak_label])
+    if timeframe == "15분봉":
+        running_peak = np.maximum(peak, ind["High"].cummax())
+        ind["DD"] = (ind["Close"] / running_peak - 1.0) * 100
+    else:
+        ind["DD"] = dd.reindex(ind.index)
+
+    show_summary(daily, ind, timeframe, source, peak_label, peak, peak_day, float(dd.iloc[-1]), price)
+
+    if timeframe == "15분봉":
+        period = st.segmented_control(
+            "차트 기간", list(MINUTE_PERIODS), default=DEFAULT_PERIOD[timeframe], required=True, key="period_15분봉"
+        ) or DEFAULT_PERIOD[timeframe]
+        days = pd.Index(ind.index.normalize().unique())[-MINUTE_PERIODS[period]:]
+        view = ind[ind.index.normalize().isin(days)]
+    else:
+        period = st.segmented_control(
+            "차트 기간", list(PERIODS), default=DEFAULT_PERIOD[timeframe], required=True, key=f"period_{timeframe}"
+        ) or DEFAULT_PERIOD[timeframe]
+        since = ind.index[-1] - pd.DateOffset(months=PERIODS[period])
+        view = ind[ind.index > since]
+    if len(view) < 2:
+        view = ind.tail(2)
+
+    fig = build_figure(view, timeframe, params, interactive)
+    st.plotly_chart(fig, config={"displayModeBar": interactive, "scrollZoom": interactive, "displaylogo": False})
+
+    st.caption(
+        "지표는 과거 가격으로 계산한 참고값이에요. 매매 판단과 책임은 본인에게 있어요.  \n"
+        "데이터 출처에 따라 증권사 앱 시세(특히 NXT 시간외까지 합친 통합시세)와 값이 조금 다를 수 있고, "
+        "장중에는 오늘 봉이 아직 완성되지 않은 상태예요."
+    )
+
+
 def main():
     st.set_page_config(page_title="내 매수 체크 차트", page_icon="📈", layout="centered")
     st.markdown("### 📈 내 매수 체크 차트")  # 폰에서 한 줄에 들어가는 크기
@@ -587,8 +902,12 @@ def main():
     if target is None:
         return
     code, name, market = target
+    live = kis_config() is not None
 
-    timeframe = st.segmented_control("봉 단위", TIMEFRAMES, default="일봉", required=True, key="timeframe") or "일봉"
+    timeframes = LIVE_TIMEFRAMES if live else TIMEFRAMES
+    if st.session_state.timeframe not in timeframes:
+        st.session_state.timeframe = "일봉"
+    timeframe = st.segmented_control("봉 단위", timeframes, required=True, key="timeframe") or "일봉"
 
     with st.expander("설정"):
         peak_label = st.selectbox("고점 기준 기간", list(PEAK_WINDOWS), index=len(PEAK_WINDOWS) - 1)
@@ -602,7 +921,8 @@ def main():
             help="켜면 드래그로 차트를 옮기고 확대할 수 있어요. 폰에서는 꺼 두는 게 화면을 내리기 편해요.",
         )
         if st.button("시세 다시 받기"):
-            load_prices.clear()
+            for cached in (load_prices, kis_price, kis_daily_recent, kis_today_minutes):
+                cached.clear()
     if fast >= slow:
         st.warning("MACD 단기 기간은 장기 기간보다 짧아야 해서 기본값(12, 26)으로 계산했어요.")
         fast, slow = MACD_FAST, MACD_SLOW
@@ -616,34 +936,17 @@ def main():
                 st.code(str(e))
             return
 
-    ind = add_indicators(to_timeframe(daily, timeframe), fast, slow, signal)
-    if len(ind) < 3 or len(daily) < 3:
-        st.warning("데이터가 너무 적어서 지표를 계산할 수 없어요.")
-        return
-    if len(ind) < slow + signal:
-        st.info("상장한 지 얼마 안 된 종목이라 MACD가 아직 부정확할 수 있어요.")
+    st.subheader(f"{name} ({code})")
+    if code in st.session_state.watchlist.values():
+        st.button("☆ 관심종목에서 빼기", on_click=remove_current, key="watchlist_remove")
+    else:
+        st.button("⭐ 관심종목에 추가", on_click=add_current, key="watchlist_add", type="primary")
 
-    dd, peak, peak_day = drawdown_from_peak(daily, PEAK_WINDOWS[peak_label])
-    ind["DD"] = dd.reindex(ind.index)
-
-    show_summary(name, code, daily, ind, timeframe, source, peak_label, peak, peak_day, float(dd.iloc[-1]))
-
-    period = st.segmented_control(
-        "차트 기간", list(PERIODS), default=DEFAULT_PERIOD[timeframe], required=True, key=f"period_{timeframe}"
-    ) or DEFAULT_PERIOD[timeframe]
-    since = ind.index[-1] - pd.DateOffset(months=PERIODS[period])
-    view = ind[ind.index > since]
-    if len(view) < 2:
-        view = ind.tail(2)
-
-    fig = build_figure(view, timeframe, (fast, slow, signal), interactive)
-    st.plotly_chart(fig, config={"displayModeBar": interactive, "scrollZoom": interactive, "displaylogo": False})
-
-    st.caption(
-        "지표는 과거 가격으로 계산한 참고값이에요. 매매 판단과 책임은 본인에게 있어요.  \n"
-        "데이터 출처에 따라 증권사 앱 시세(특히 NXT 시간외까지 합친 통합시세)와 값이 조금 다를 수 있고, "
-        "장중에는 오늘 봉이 아직 완성되지 않은 상태예요."
-    )
+    refresh = REFRESH_SECONDS if live and market_hours() else None
+    if refresh:
+        st.caption(f"🔴 실시간 · 장중에는 {refresh}초마다 저절로 새로 받아요")
+    body = st.fragment(show_body, run_every=refresh)
+    body(code, daily, source, timeframe, live, peak_label, (fast, slow, signal), interactive)
 
     # 다른 관심종목 시세를 미리 받아 둬서, 버튼을 누르면 바로 바뀌게 해요
     for other in st.session_state.watchlist.values():

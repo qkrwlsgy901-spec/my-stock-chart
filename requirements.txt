@@ -4,3 +4,5 @@ pandas>=2.2
 numpy>=1.26
 finance-datareader>=0.9.200
 yfinance>=1.0
+requests>=2.31
+tzdata
