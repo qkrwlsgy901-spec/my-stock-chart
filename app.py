@@ -610,8 +610,8 @@ class KisRateLimitError(RuntimeError):
 
 @st.cache_resource(show_spinner=False)
 def kis_limiter():
-    """한국투자증권 호출 간격을 지켜 주는 장치. 앱 전체가 같이 써서 초당 약 8건을 넘지 않게 해요."""
-    return {"lock": threading.Lock(), "next": 0.0, "gap": 0.12}
+    """한국투자증권 호출 간격을 지켜 주는 장치. 앱 전체가 같이 써서 초당 약 4건을 넘지 않게 해요."""
+    return {"lock": threading.Lock(), "next": 0.0, "gap": 0.25}
 
 
 def _kis_wait(limiter):
@@ -623,6 +623,15 @@ def _kis_wait(limiter):
         limiter["next"] = max(now, limiter["next"]) + limiter["gap"]
     if wait > 0:
         time.sleep(wait)
+
+
+def _kis_cooldown(limiter, seconds):
+    """호출 한도에 걸리면 모두 잠깐 쉬게 해요(다른 호출들도 같이 늦춰요)."""
+    if limiter:
+        with limiter["lock"]:
+            limiter["next"] = max(limiter["next"], time.monotonic() + seconds)
+    else:
+        time.sleep(seconds)
 
 
 def _kis_call(cfg, token, path, tr_id, params):
@@ -648,7 +657,7 @@ def _kis_call(cfg, token, path, tr_id, params):
             return body
         msg_cd = body.get("msg_cd", "")
         if msg_cd == "EGW00201":  # 초당 호출 한도 초과
-            time.sleep(0.5 * (attempt + 1))
+            _kis_cooldown(cfg.get("limiter"), 1.0 * (attempt + 1))
             continue
         if msg_cd in ("EGW00121", "EGW00123"):  # 토큰이 만료됐거나 잘못됨
             raise KisTokenError(msg_cd)
