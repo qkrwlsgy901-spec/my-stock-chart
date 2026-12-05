@@ -22,11 +22,41 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import streamlit as st
+
+# 앱이 도는 동안 오른쪽 위에 뜨는 '운동하는 사람' 그림 대신 빙글빙글 도는 동그라미를 보여 줘요.
+# 무거운 라이브러리(pandas·plotly)를 불러오기 전에 먼저 넣어서, 앱이 막 깨어났을 때도 동그라미가 보여요.
+LOADING_CSS = """
+<style>
+[data-testid="stStatusWidgetRunningIcon"] {
+  width: 1.6rem !important;
+  height: 1.6rem !important;
+}
+[data-testid="stStatusWidgetRunningIcon"] > * {
+  display: none !important;
+}
+[data-testid="stStatusWidgetRunningIcon"]::after {
+  content: "";
+  box-sizing: border-box;
+  width: 1.1rem;
+  height: 1.1rem;
+  border-radius: 50%;
+  border: 2.5px solid rgba(128, 128, 128, 0.25);
+  border-top-color: #FF4B4B;
+  animation: mbc-spin 0.8s linear infinite;
+}
+@keyframes mbc-spin {
+  to { transform: rotate(360deg); }
+}
+</style>
+"""
+if __name__ == "__main__":
+    st.html(LOADING_CSS)
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import requests
-import streamlit as st
 from plotly.subplots import make_subplots
 
 # 관심종목 기본 목록(그룹별). 관심종목을 저장한 적 없는 기기에서 처음 보이는 목록이에요.
