@@ -373,8 +373,9 @@ def sync_watchlist():
         on_stored_change=lambda: None,
     )
     stored = getattr(result, "stored", None)
-    if not stored or stored == ss.get("watchlist_seen"):
+    if not stored or stored == ss.get("watchlist_applied"):
         return
+    ss.watchlist_applied = stored
     ss.watchlist_seen = stored
     try:
         restored = {str(n): str(c) for n, c in json.loads(stored)}
@@ -383,7 +384,8 @@ def sync_watchlist():
     first_time = not ss.get("watchlist_restored")
     ss.watchlist_restored = True
     ss.watchlist = restored
-    if first_time and restored and not ss.query.strip():  # 처음 열 때는 저장된 첫 종목부터 보여줘요
+    # 앱을 처음 열었을 때만, 아직 아무것도 누르지 않았다면 저장된 첫 종목부터 보여줘요
+    if first_time and restored and not ss.get("user_moved") and not ss.query.strip():
         name, code = next(iter(restored.items()))
         ss.current = {"code": code, "name": name, "market": None}
         ss.pick = name
@@ -392,11 +394,14 @@ def sync_watchlist():
 def save_watchlist():
     ss = st.session_state
     ss.watchlist_save = json.dumps(list(ss.watchlist.items()), ensure_ascii=False)
+    ss.watchlist_seen = ss.watchlist_save
+    ss.watchlist_restored = True
 
 
 def on_pick():
     """관심종목 버튼을 누르면 검색어를 지우고 그 종목으로 바로 바꿔요."""
     ss = st.session_state
+    ss.user_moved = True
     name = ss.pick
     if name is None:  # 이미 고른 버튼을 다시 눌러 선택이 풀리면 원래대로 되돌려요
         cur = ss.current
@@ -407,12 +412,14 @@ def on_pick():
 
 
 def on_query():
+    st.session_state.user_moved = True
     if st.session_state.query.strip():
         st.session_state.pick = None  # 검색한 종목을 보는 동안에는 관심종목 선택 표시를 꺼요
 
 
 def add_current():
     ss = st.session_state
+    ss.user_moved = True
     cur = ss.current
     ss.watchlist = {**ss.watchlist, cur["name"]: cur["code"]}
     save_watchlist()
@@ -422,6 +429,7 @@ def add_current():
 
 def remove_current():
     ss = st.session_state
+    ss.user_moved = True
     cur = ss.current
     ss.watchlist = {n: c for n, c in ss.watchlist.items() if c != cur["code"]}
     save_watchlist()
