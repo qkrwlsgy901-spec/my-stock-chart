@@ -16,6 +16,7 @@
 
 import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
@@ -603,6 +604,27 @@ class KisTokenError(RuntimeError):
     """접근 토큰이 만료됐거나 잘못됐을 때(새로 받으면 돼요)."""
 
 
+class KisRateLimitError(RuntimeError):
+    """초당 호출 한도에 계속 걸렸을 때(다른 거래소 코드로 다시 물어봐도 소용없어요)."""
+
+
+@st.cache_resource(show_spinner=False)
+def kis_limiter():
+    """한국투자증권 호출 간격을 지켜 주는 장치. 앱 전체가 같이 써서 초당 약 8건을 넘지 않게 해요."""
+    return {"lock": threading.Lock(), "next": 0.0, "gap": 0.12}
+
+
+def _kis_wait(limiter):
+    if not limiter:
+        return
+    with limiter["lock"]:
+        now = time.monotonic()
+        wait = limiter["next"] - now
+        limiter["next"] = max(now, limiter["next"]) + limiter["gap"]
+    if wait > 0:
+        time.sleep(wait)
+
+
 def _kis_call(cfg, token, path, tr_id, params):
     """한국투자증권 시세 조회 한 번. Streamlit 기능을 쓰지 않아서 여러 개를 동시에 불러도 돼요.
     초당 호출 한도에 걸리면 잠깐 쉬었다가 다시 시도해요."""
@@ -616,6 +638,7 @@ def _kis_call(cfg, token, path, tr_id, params):
         "tr_cont": "",
     }
     for attempt in range(3):
+        _kis_wait(cfg.get("limiter"))
         res = requests.get(KIS_URL[cfg["env"]] + path, headers=headers, params=params, timeout=10)
         try:
             body = res.json()
@@ -625,12 +648,12 @@ def _kis_call(cfg, token, path, tr_id, params):
             return body
         msg_cd = body.get("msg_cd", "")
         if msg_cd == "EGW00201":  # 초당 호출 한도 초과
-            time.sleep(0.4 * (attempt + 1))
+            time.sleep(0.5 * (attempt + 1))
             continue
         if msg_cd in ("EGW00121", "EGW00123"):  # 토큰이 만료됐거나 잘못됨
             raise KisTokenError(msg_cd)
         raise RuntimeError(f"{msg_cd or res.status_code} {str(body.get('msg1', '')).strip()}".strip())
-    raise RuntimeError("한국투자증권 API 호출 한도에 계속 걸렸어요")
+    raise KisRateLimitError("EGW00201 한국투자증권 API 초당 호출 한도에 계속 걸렸어요")
 
 
 def kis_run(fn, *args):
@@ -638,6 +661,7 @@ def kis_run(fn, *args):
     cfg = kis_config()
     if cfg is None:
         raise RuntimeError("한국투자증권 키가 설정되어 있지 않아요")
+    cfg = {**cfg, "limiter": kis_limiter()}
     for _ in range(2):
         token = kis_token(cfg["env"], cfg["key"], cfg["secret"])
         try:
@@ -680,7 +704,7 @@ def _quote_kr(cfg, token, code):
                 cfg, token, "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
                 {"FID_COND_MRKT_DIV_CODE": market, "FID_INPUT_ISCD": code},
             )
-        except KisTokenError:
+        except (KisTokenError, KisRateLimitError):
             raise
         except RuntimeError as e:
             error = e
@@ -743,7 +767,7 @@ def _quote_us(cfg, token, sym, known):
                 cfg, token, "/uapi/overseas-price/v1/quotations/price", "HHDFS00000300",
                 {"AUTH": "", "EXCD": excd, "SYMB": sym},
             )
-        except KisTokenError:
+        except (KisTokenError, KisRateLimitError):
             raise
         except RuntimeError as e:
             error = e
@@ -778,6 +802,7 @@ def kis_quotes(specs):
     cfg = kis_config()
     if cfg is None:
         return {f"{k}:{s}": {"error": "한국투자증권 키가 설정되어 있지 않아요"} for k, s in specs}
+    cfg = {**cfg, "limiter": kis_limiter()}
     known = us_exchange_cache()
     results = {}
     for _ in range(2):
@@ -1042,8 +1067,9 @@ TABLE_CSS = """
 .row:hover, .row:active { background: rgba(128, 128, 128, 0.10); }
 .row.cur { background: rgba(229, 56, 59, 0.08); }
 .row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.nm { font-weight: 600; }
-.nm em { font-style: normal; font-weight: 400; font-size: 9px; color: #D97706; margin-left: 3px; vertical-align: super; }
+.row .nm { display: flex; align-items: flex-start; min-width: 0; overflow: visible; }
+.nm b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.nm em { flex: none; font-style: normal; font-size: 9px; line-height: 1; color: #D97706; margin-left: 3px; }
 .up { color: #E5383B; }
 .dn { color: #2D6BD8; }
 .fl { opacity: 0.6; }
@@ -1088,7 +1114,7 @@ export default function(component) {
             g.rows.forEach(function (r) {
                 const tone = r.dir > 0 ? 'up' : (r.dir < 0 ? 'dn' : 'fl');
                 parts.push('<div class="row' + (r.key === data.current ? ' cur' : '') + '" data-key="' + esc(r.key) + '">'
-                    + '<span class="nm">' + esc(r.name) + (r.delayed ? '<em>지연</em>' : '') + '</span>'
+                    + '<span class="nm"><b>' + esc(r.name) + '</b>' + (r.delayed ? '<em>지연</em>' : '') + '</span>'
                     + '<span>' + esc(r.price) + '</span>'
                     + '<span class="' + tone + '">' + esc(r.chg) + '</span>'
                     + '<span class="' + tone + '">' + esc(r.pct) + '</span>'
@@ -1345,8 +1371,9 @@ def search_any(query):
 
 
 def watchlist_quotes(items, live):
-    """표에 넣을 시세. 실시간(한국투자증권)을 먼저, 안 되면 지연 시세(야후·일봉)로 채워요. (시세, 오류)"""
-    quotes, errors = {}, {}
+    """표에 넣을 시세. 실시간(한국투자증권)을 먼저, 안 되면 지연 시세(야후·일봉)로 채워요.
+    (시세, 못 받은 종목의 이유, 실시간 대신 지연 시세로 채운 종목의 이유)"""
+    quotes, errors, realtime_errors = {}, {}, {}
     realtime = sorted({(it["kind"], it["sym"]) for it in items if live and it["kind"] in REALTIME_KINDS})
     if realtime:
         try:
@@ -1355,7 +1382,7 @@ def watchlist_quotes(items, live):
             got = {f"{k}:{s}": {"error": str(e)} for k, s in realtime}
         for key, q in got.items():
             if "error" in q:
-                errors[key] = q["error"]
+                errors[key] = realtime_errors[key] = q["error"]
             else:
                 quotes[key] = {**q, "delayed": False}
 
@@ -1386,7 +1413,8 @@ def watchlist_quotes(items, live):
             errors.pop(key, None)
         except Exception as e:
             errors.setdefault(key, str(e))
-    return quotes, errors
+    notes = {key: err for key, err in realtime_errors.items() if key in quotes}
+    return quotes, errors, notes
 
 
 def table_data(groups, quotes, current):
@@ -1421,7 +1449,7 @@ def watchlist_table(live):
     if not items:
         st.info("관심종목이 비어 있어요. 위에서 종목을 검색해 차트를 연 뒤 ⭐ 버튼으로 넣어 보세요.")
         return
-    quotes, errors = watchlist_quotes(items, live)
+    quotes, errors, notes = watchlist_quotes(items, live)
     current = item_key(ss.current) if ss.current else None
     result = watch_table(data=table_data(ss.groups, quotes, current), key="watch_table", on_pick_change=lambda: None)
     picked = getattr(result, "pick", None)
@@ -1436,10 +1464,14 @@ def watchlist_table(live):
     if not live:
         note += " · 한국투자증권 키가 없어서 모두 지연 시세예요"
     st.caption(f"{now_text()} 기준 · {note}")
+    names = {item_key(it): it["name"] for it in items}
     if errors:
-        names = {item_key(it): it["name"] for it in items}
         with st.expander(f"시세를 못 받은 종목 {len(errors)}개"):
             for key, err in errors.items():
+                st.caption(f"{names.get(key, key)}: {err}")
+    if notes:
+        with st.expander(f"실시간 대신 지연 시세로 보여 준 종목 {len(notes)}개"):
+            for key, err in notes.items():
                 st.caption(f"{names.get(key, key)}: {err}")
 
 
