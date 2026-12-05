@@ -1,20 +1,23 @@
 """내 매수 체크 차트 (Streamlit 앱)
 
-종목을 고르면 한 화면에 아래 다섯 가지를 보여줘요.
+[관심종목] 화면: 트레이딩뷰 왓치리스트처럼 그룹별 표(현재가·대비·등락률·거래량). 종목을 누르면 차트로 넘어가요.
+[차트] 화면: 종목 하나를 아래 다섯 칸으로 보여줘요.
 1) 캔들 + 이동평균(5·20·60·120)
 2) 거래량
 3) MACD · 시그널
 4) MACD OSC
 5) 고점 대비 하락률
-맨 위에는 매수 전에 보는 네 가지(MACD, OSC, 거래량, 고점 대비)를 카드로 요약해요.
+차트 아래에는 매수 전에 보는 네 가지(MACD, OSC, 거래량, 고점 대비)를 카드로 요약해요.
 
-데이터: FinanceDataReader(네이버 금융 일봉). 실패하면 yfinance(야후 파이낸스)로 한 번 더 시도해요.
+시세: 국내주식·코스피·코스닥·미국 주식·ETF는 한국투자증권 Open API로 실시간(키가 있을 때),
+지수·환율·선물·금리는 야후 파이낸스(지연). 일봉은 FinanceDataReader(네이버 금융)·야후 파이낸스.
 지표는 과거 가격으로 계산한 참고값이에요. 매매 판단과 책임은 본인에게 있어요.
 """
 
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -25,11 +28,58 @@ import requests
 import streamlit as st
 from plotly.subplots import make_subplots
 
-# 관심종목: 여기만 고치면 위쪽 버튼 목록이 바뀌어요. 형식은 "이름": "종목코드"
-WATCHLIST = {
-    "SK하이닉스": "000660",
-    "삼성전자": "005930",
+# 관심종목 기본 목록(그룹별). 관심종목을 저장한 적 없는 기기에서 처음 보이는 목록이에요.
+# kind: kr = 국내주식(6자리 코드), kr_index = 국내지수(0001 코스피, 1001 코스닥, 2001 코스피200),
+#       us = 미국 주식·ETF(티커), yahoo = 야후 파이낸스 심볼(지수·환율·선물·금리, 지연 시세)
+DEFAULT_GROUPS = [
+    {"name": "지수", "items": [
+        {"name": "코스피", "kind": "kr_index", "sym": "0001"},
+        {"name": "코스닥", "kind": "kr_index", "sym": "1001"},
+        {"name": "S&P500", "kind": "yahoo", "sym": "^GSPC"},
+        {"name": "나스닥", "kind": "yahoo", "sym": "^IXIC"},
+        {"name": "나스닥100", "kind": "yahoo", "sym": "^NDX"},
+        {"name": "다우", "kind": "yahoo", "sym": "^DJI"},
+        {"name": "니케이225", "kind": "yahoo", "sym": "^N225"},
+    ]},
+    {"name": "지수 ETF (실시간)", "items": [
+        {"name": "SPY · S&P500", "kind": "us", "sym": "SPY"},
+        {"name": "QQQ · 나스닥100", "kind": "us", "sym": "QQQ"},
+        {"name": "DIA · 다우", "kind": "us", "sym": "DIA"},
+        {"name": "EWY · 한국", "kind": "us", "sym": "EWY"},
+    ]},
+    {"name": "외환", "items": [
+        {"name": "달러/원", "kind": "yahoo", "sym": "KRW=X"},
+        {"name": "유로/원", "kind": "yahoo", "sym": "EURKRW=X"},
+        {"name": "엔/원", "kind": "yahoo", "sym": "JPYKRW=X"},
+        {"name": "달러/엔", "kind": "yahoo", "sym": "JPY=X"},
+    ]},
+    {"name": "국내주식", "items": [
+        {"name": "SK하이닉스", "kind": "kr", "sym": "000660"},
+        {"name": "삼성전자", "kind": "kr", "sym": "005930"},
+    ]},
+    {"name": "해외주식", "items": [
+        {"name": "MSFT", "kind": "us", "sym": "MSFT"},
+        {"name": "AAPL", "kind": "us", "sym": "AAPL"},
+        {"name": "NFLX", "kind": "us", "sym": "NFLX"},
+        {"name": "NVDA", "kind": "us", "sym": "NVDA"},
+        {"name": "TSLA", "kind": "us", "sym": "TSLA"},
+    ]},
+    {"name": "선물·금리", "items": [
+        {"name": "나스닥100 선물", "kind": "yahoo", "sym": "NQ=F"},
+        {"name": "다우 선물", "kind": "yahoo", "sym": "YM=F"},
+        {"name": "미국채 10년", "kind": "yahoo", "sym": "^TNX"},
+    ]},
+]
+KINDS = ("kr", "kr_index", "us", "yahoo")
+REALTIME_KINDS = ("kr", "kr_index", "us")  # 한국투자증권 키가 있으면 실시간
+KR_INDEX = {  # 국내지수 코드: (이름, FinanceDataReader 심볼, 야후 심볼)
+    "0001": ("코스피", "KS11", "^KS11"),
+    "1001": ("코스닥", "KQ11", "^KQ11"),
+    "2001": ("코스피200", "KS200", "^KS200"),
 }
+RATE_SYMBOLS = ("^TNX", "^FVX", "^TYX", "^IRX")  # 미국 국채금리(%)
+VIEWS = ["📋 관심종목", "📈 차트"]
+TABLE_REFRESH_SECONDS = 15  # 관심종목 표 자동 새로고침 간격(초)
 
 # 지표 기본값 (증권사 MTS 기본값과 같아요)
 MACD_FAST, MACD_SLOW, MACD_SIGNAL = 12, 26, 9
@@ -161,6 +211,114 @@ def load_listing():
     return out.reset_index(drop=True)
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def yahoo_history(sym):
+    """야후 파이낸스 일봉(약 10년). 해외 지수·환율·선물·금리·미국 주식 차트에 써요."""
+    problems = []
+    try:
+        import yfinance as yf
+
+        df = clean_ohlcv(yf.Ticker(sym).history(period="10y", interval="1d", auto_adjust=False))
+        if not df.empty:
+            return df
+        problems.append("yfinance: 받은 데이터가 없어요")
+    except Exception as e:
+        problems.append(f"yfinance: {e}")
+    try:
+        import FinanceDataReader as fdr
+
+        start = (date.today() - timedelta(days=365 * HISTORY_YEARS)).isoformat()
+        df = clean_ohlcv(fdr.DataReader("YAHOO:" + sym, start))
+        if not df.empty:
+            return df
+        problems.append("FinanceDataReader: 받은 데이터가 없어요")
+    except Exception as e:
+        problems.append(f"FinanceDataReader: {e}")
+    raise RuntimeError(" / ".join(problems))
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def kr_index_history(code):
+    """국내지수 일봉. FinanceDataReader(한국거래소 지수)를 먼저, 안 되면 야후 파이낸스."""
+    _, fdr_sym, yahoo_sym = KR_INDEX[code]
+    try:
+        import FinanceDataReader as fdr
+
+        start = (date.today() - timedelta(days=365 * HISTORY_YEARS)).isoformat()
+        df = clean_ohlcv(fdr.DataReader(fdr_sym, start))
+        if not df.empty:
+            return df, "FinanceDataReader(한국거래소)"
+    except Exception:
+        pass
+    return yahoo_history(yahoo_sym), "yfinance(야후 파이낸스)"
+
+
+def load_history(item):
+    """종목 종류에 맞는 곳에서 일봉을 받아요. (일봉 표, 데이터 출처)"""
+    kind, sym = item["kind"], item["sym"]
+    if kind == "kr":
+        return load_prices(sym, item.get("market"))
+    if kind == "kr_index":
+        return kr_index_history(sym)
+    if kind == "us":
+        try:
+            return yahoo_history(sym), "yfinance(야후 파이낸스)"
+        except Exception as yahoo_error:
+            if kis_config() is None:
+                raise
+            try:  # 야후가 막히면 한국투자증권 일봉(최근 약 300거래일)으로
+                return kis_us_daily(sym), "한국투자증권"
+            except Exception as kis_error:
+                raise RuntimeError(f"{yahoo_error} / 한국투자증권: {kis_error}") from None
+    return yahoo_history(sym), "yfinance(야후 파이낸스)"
+
+
+def ticker_frame(data, sym):
+    """yf.download 결과(종목이 여러 개면 2단 열)에서 한 종목 표만 꺼내요."""
+    if isinstance(data.columns, pd.MultiIndex):
+        for level in range(data.columns.nlevels):
+            if sym in data.columns.get_level_values(level):
+                return data.xs(sym, axis=1, level=level)
+        raise KeyError(sym)
+    return data
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def yahoo_quotes(syms):
+    """야후 파이낸스 지연 시세를 한 번에 받아요(1분 동안은 다시 받지 않아요). {심볼: 시세 또는 오류}"""
+    try:
+        import yfinance as yf
+
+        data = yf.download(
+            list(syms), period="7d", interval="1d", group_by="ticker",
+            auto_adjust=False, progress=False, threads=True,
+        )
+    except Exception as e:
+        return {s: {"error": f"yfinance: {e}"} for s in syms}
+    out = {}
+    for s in syms:
+        try:
+            df = ticker_frame(data, s).dropna(subset=["Close"])
+            out[s] = daily_quote(df) if len(df) else {"error": "야후 파이낸스에 시세가 없어요"}
+        except Exception as e:
+            out[s] = {"error": f"yfinance: {e}"}
+    return out
+
+
+def daily_quote(df):
+    """일봉 마지막 두 줄로 현재가·전일 대비·등락률·거래량을 만들어요."""
+    close = df["Close"].astype(float)
+    last = float(close.iloc[-1])
+    prev = float(close.iloc[-2]) if len(close) > 1 else np.nan
+    change = last - prev
+    volume = float(df["Volume"].iloc[-1]) if "Volume" in df.columns and pd.notna(df["Volume"].iloc[-1]) else 0.0
+    return {
+        "price": last, "base": prev, "change": change,
+        "pct": change / prev * 100 if prev and prev == prev else np.nan,
+        "volume": volume, "time": f"{pd.Timestamp(df.index[-1]):%m-%d}",
+    }
+
+
 # [지표 계산]
 def to_timeframe(daily, timeframe):
     """일봉을 주봉·월봉으로 묶어요. 각 봉의 날짜는 그 기간의 마지막 거래일이에요."""
@@ -212,11 +370,50 @@ def drawdown_from_peak(daily, window):
 
 # [화면 글귀]
 def fmt(x, signed=False):
-    """큰 값은 정수로, 작은 값은 소수 둘째 자리까지 보여줘요."""
+    """큰 값은 정수로, 작은 값일수록 소수 자리를 늘려서 보여줘요(환율처럼 값이 작은 종목의 MACD용)."""
     if pd.isna(x):
         return "-"
-    spec = ",.0f" if abs(x) >= 100 else ",.2f"
+    size = abs(x)
+    spec = ",.0f" if size >= 100 else ",.2f" if size >= 1 else ",.3f" if size >= 0.01 else ",.4f"
     return format(x, ("+" if signed else "") + spec)
+
+
+def price_decimals(item, value):
+    """가격을 소수 몇 자리까지 보여줄지. 국내주식 0, 환율 2~3, 금리 3, 나머지 2."""
+    size = abs(value) if value is not None and value == value else 0
+    if item["kind"] == "kr":
+        return 0
+    if item["kind"] == "yahoo" and item["sym"] in RATE_SYMBOLS:
+        return 3
+    if item["kind"] == "yahoo" and item["sym"].endswith("=X"):
+        return 2 if size >= 1000 else 3
+    return 2 if size >= 1 else 4
+
+
+def fmt_num(value, decimals, signed=False):
+    if value is None or pd.isna(value):
+        return "-"
+    return format(value, ("+" if signed else "") + f",.{decimals}f")
+
+
+def fmt_volume(value):
+    """거래량을 트레이딩뷰처럼 짧게(1.27M, 318.17K). 거래량이 없는 종목은 빈칸."""
+    if value is None or pd.isna(value) or value <= 0:
+        return ""
+    for unit, size in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if value >= size:
+            return f"{value / size:.2f}{unit}"
+    return f"{value:,.0f}"
+
+
+def price_text(item, value):
+    """차트 화면용 가격 글자: 국내주식은 '원', 미국 주식은 '$'를 붙여요."""
+    text = fmt_num(value, price_decimals(item, value))
+    if item["kind"] == "kr":
+        return text + "원"
+    if item["kind"] == "us":
+        return "$" + text
+    return text
 
 
 def osc_state(now, before):
@@ -248,8 +445,8 @@ def panel_domains(heights, gaps):
     return domains
 
 
-def build_figure(view, timeframe, params, interactive=False):
-    """가격·거래량·MACD·OSC·고점 대비 하락률 5단 차트를 만들어요."""
+def build_figure(view, timeframe, params, interactive=False, decimals=0):
+    """가격·거래량·MACD·OSC·고점 대비 하락률 5단 차트를 만들어요. decimals는 가격 소수 자리."""
     fast, slow, signal = params
     unit = BAR_UNIT[timeframe]
     # 가로축 글씨: 15분봉은 날짜 아래 줄에 시간, 일·주봉은 날짜, 월봉은 연.월
@@ -272,7 +469,7 @@ def build_figure(view, timeframe, params, interactive=False):
     # ① 캔들 + 이동평균
     when = view.index.strftime(x_format.replace("<br>", " "))  # 캔들을 누르면 맨 윗줄에 날짜(시간)
     candle_text = [
-        f"<b>{d}</b><br>시 {o:,.0f}<br>고 {h:,.0f}<br>저 {lo:,.0f}<br>종 {c:,.0f}"
+        f"<b>{d}</b><br>시 {o:,.{decimals}f}<br>고 {h:,.{decimals}f}<br>저 {lo:,.{decimals}f}<br>종 {c:,.{decimals}f}"
         for d, o, h, lo, c in zip(when, view["Open"], view["High"], view["Low"], view["Close"])
     ]
     fig.add_trace(
@@ -348,6 +545,7 @@ def build_figure(view, timeframe, params, interactive=False):
     for row in (1, 2):
         fig.update_xaxes(showticklabels=True, row=row, col=1)
     fig.update_yaxes(side="right", tickformat=",", hoverformat=",.0f")
+    fig.update_yaxes(hoverformat=f",.{decimals}f", row=1, col=1)
     fig.update_yaxes(tickformat="~s", row=2, col=1)
     fig.update_yaxes(hoverformat=",.2f", row=3, col=1)
     fig.update_yaxes(hoverformat=",.2f", row=4, col=1)
@@ -401,21 +599,23 @@ def kis_token(env, key, secret):
     return body["access_token"]
 
 
-def kis_get(path, tr_id, params):
-    """시세 조회 API를 불러요. 초당 호출 한도에 걸리면 잠깐 쉬었다가 다시 시도해요."""
-    cfg = kis_config()
-    if cfg is None:
-        raise RuntimeError("한국투자증권 키가 설정되어 있지 않아요")
+class KisTokenError(RuntimeError):
+    """접근 토큰이 만료됐거나 잘못됐을 때(새로 받으면 돼요)."""
+
+
+def _kis_call(cfg, token, path, tr_id, params):
+    """한국투자증권 시세 조회 한 번. Streamlit 기능을 쓰지 않아서 여러 개를 동시에 불러도 돼요.
+    초당 호출 한도에 걸리면 잠깐 쉬었다가 다시 시도해요."""
+    headers = {
+        "content-type": "application/json; charset=utf-8",
+        "authorization": "Bearer " + token,
+        "appkey": cfg["key"],
+        "appsecret": cfg["secret"],
+        "tr_id": tr_id,
+        "custtype": "P",
+        "tr_cont": "",
+    }
     for attempt in range(3):
-        headers = {
-            "content-type": "application/json; charset=utf-8",
-            "authorization": "Bearer " + kis_token(cfg["env"], cfg["key"], cfg["secret"]),
-            "appkey": cfg["key"],
-            "appsecret": cfg["secret"],
-            "tr_id": tr_id,
-            "custtype": "P",
-            "tr_cont": "",
-        }
         res = requests.get(KIS_URL[cfg["env"]] + path, headers=headers, params=params, timeout=10)
         try:
             body = res.json()
@@ -425,13 +625,31 @@ def kis_get(path, tr_id, params):
             return body
         msg_cd = body.get("msg_cd", "")
         if msg_cd == "EGW00201":  # 초당 호출 한도 초과
-            time.sleep(0.5 * (attempt + 1))
+            time.sleep(0.4 * (attempt + 1))
             continue
-        if msg_cd in ("EGW00121", "EGW00123"):  # 토큰이 만료됐거나 잘못됨 → 새로 받기
-            kis_token.clear()
-            continue
+        if msg_cd in ("EGW00121", "EGW00123"):  # 토큰이 만료됐거나 잘못됨
+            raise KisTokenError(msg_cd)
         raise RuntimeError(f"{msg_cd or res.status_code} {str(body.get('msg1', '')).strip()}".strip())
-    raise RuntimeError("한국투자증권 API 호출이 계속 실패했어요")
+    raise RuntimeError("한국투자증권 API 호출 한도에 계속 걸렸어요")
+
+
+def kis_run(fn, *args):
+    """토큰을 붙여 fn(cfg, token, *args)를 불러요. 토큰이 거부되면 한 번 새로 받아서 다시 해요."""
+    cfg = kis_config()
+    if cfg is None:
+        raise RuntimeError("한국투자증권 키가 설정되어 있지 않아요")
+    for _ in range(2):
+        token = kis_token(cfg["env"], cfg["key"], cfg["secret"])
+        try:
+            return fn(cfg, token, *args)
+        except KisTokenError:
+            kis_token.clear()
+    raise RuntimeError("한국투자증권 접근 토큰이 계속 거부됐어요")
+
+
+def kis_get(path, tr_id, params):
+    """시세 조회 API를 불러요."""
+    return kis_run(_kis_call, path, tr_id, params)
 
 
 def _num(row, key):
@@ -441,17 +659,29 @@ def _num(row, key):
         return 0.0
 
 
-@st.cache_data(ttl=3, show_spinner=False)
-def kis_price(code):
-    """현재가. 통합(KRX+NXT) 시세를 먼저 시도하고, 안 되면 KRX 시세를 써요."""
+def _signed(value, sign):
+    """대비 부호(1 상한, 2 상승, 3 보합, 4 하한, 5 하락)를 값에 붙여요."""
+    sign = str(sign or "")
+    if sign in ("4", "5"):
+        return -abs(value)
+    if sign in ("1", "2"):
+        return abs(value)
+    if sign == "3":
+        return 0.0
+    return value
+
+
+def _quote_kr(cfg, token, code):
+    """국내주식 현재가. 통합(KRX+NXT) 시세를 먼저 시도하고, 안 되면 KRX 시세를 써요."""
     error = None
     for market in ("UN", "J"):
         try:
-            body = kis_get(
-                "/uapi/domestic-stock/v1/quotations/inquire-price",
-                "FHKST01010100",
+            body = _kis_call(
+                cfg, token, "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
                 {"FID_COND_MRKT_DIV_CODE": market, "FID_INPUT_ISCD": code},
             )
+        except KisTokenError:
+            raise
         except RuntimeError as e:
             error = e
             continue
@@ -459,14 +689,175 @@ def kis_price(code):
         price = _num(out, "stck_prpr")
         if price <= 0:
             continue
-        return {
-            "price": price,
-            "base": _num(out, "stck_sdpr"),  # 전일 기준가
-            "volume": _num(out, "acml_vol"),
-            "market": market,
-            "time": datetime.now(KST).strftime("%H:%M:%S"),
-        }
+        base = _num(out, "stck_sdpr")  # 전일 기준가
+        change = price - base if base > 0 else _signed(_num(out, "prdy_vrss"), out.get("prdy_vrss_sign"))
+        pct = change / base * 100 if base > 0 else _signed(_num(out, "prdy_ctrt"), out.get("prdy_vrss_sign"))
+        return {"price": price, "base": base, "change": change, "pct": pct,
+                "volume": _num(out, "acml_vol"), "market": market}
     raise RuntimeError(str(error) if error else "현재가를 받지 못했어요")
+
+
+def _quote_index(cfg, token, code):
+    """국내지수 현재값(코스피 0001, 코스닥 1001, 코스피200 2001)."""
+    body = _kis_call(
+        cfg, token, "/uapi/domestic-stock/v1/quotations/inquire-index-price", "FHPUP02100000",
+        {"FID_COND_MRKT_DIV_CODE": "U", "FID_INPUT_ISCD": code},
+    )
+    out = body.get("output") or {}
+    price = _num(out, "bstp_nmix_prpr")
+    if price <= 0:
+        raise RuntimeError("지수 현재값이 비어 있어요")
+    sign = out.get("prdy_vrss_sign")
+    change = _signed(_num(out, "bstp_nmix_prdy_vrss"), sign)
+    return {"price": price, "base": price - change, "change": change,
+            "pct": _signed(_num(out, "bstp_nmix_prdy_ctrt"), sign), "volume": _num(out, "acml_vol")}
+
+
+US_EXCHANGES = ("NAS", "NYS", "AMS")  # 나스닥, 뉴욕, 아멕스
+US_DAYTIME = {"NAS": "BAQ", "NYS": "BAY", "AMS": "BAA"}  # 미국 주간거래(한국 낮 시간) 시세 코드
+
+
+def us_daytime_session():
+    """미국 주식 주간거래 시간(한국 시간 평일 10:00~18:00)인지."""
+    now = datetime.now(KST)
+    return now.weekday() < 5 and 10 <= now.hour < 18
+
+
+@st.cache_resource(show_spinner=False)
+def us_exchange_cache():
+    """미국 종목이 어느 거래소 코드로 조회되는지 기억해 둬요(한 번 찾으면 다시 안 찾아요)."""
+    return {}
+
+
+def _quote_us(cfg, token, sym, known):
+    """미국 주식·ETF 현재가. 거래소를 모르면 나스닥 → 뉴욕 → 아멕스 순서로 찾아요."""
+    first = known.get(sym)
+    regular = ([first] if first else []) + [e for e in US_EXCHANGES if e != first]
+    order = [US_DAYTIME[e] for e in regular] + regular if us_daytime_session() else regular
+    if first and us_daytime_session():
+        order = [US_DAYTIME[first], first] + [e for e in regular if e != first]
+    error = None
+    for excd in order:
+        try:
+            body = _kis_call(
+                cfg, token, "/uapi/overseas-price/v1/quotations/price", "HHDFS00000300",
+                {"AUTH": "", "EXCD": excd, "SYMB": sym},
+            )
+        except KisTokenError:
+            raise
+        except RuntimeError as e:
+            error = e
+            continue
+        out = body.get("output") or {}
+        last = _num(out, "last")
+        if last <= 0:
+            continue
+        base = _num(out, "base")  # 전일 종가
+        sign = out.get("sign")
+        change = last - base if base > 0 else _signed(_num(out, "diff"), sign)
+        pct = change / base * 100 if base > 0 else _signed(_num(out, "rate"), sign)
+        known[sym] = next((r for r, d in US_DAYTIME.items() if d == excd), excd)
+        return {"price": last, "base": base, "change": change, "pct": pct,
+                "volume": _num(out, "tvol"), "excd": excd}
+    raise RuntimeError(str(error) if error else f"{sym} 시세를 찾지 못했어요(미국 거래소에 없는 티커일 수 있어요)")
+
+
+def _quote_any(cfg, token, kind, sym, known):
+    if kind == "kr":
+        return _quote_kr(cfg, token, sym)
+    if kind == "kr_index":
+        return _quote_index(cfg, token, sym)
+    if kind == "us":
+        return _quote_us(cfg, token, sym, known)
+    raise RuntimeError(f"실시간 시세를 지원하지 않는 종류예요: {kind}")
+
+
+@st.cache_data(ttl=5, show_spinner=False)
+def kis_quotes(specs):
+    """(종류, 심볼) 여러 개의 실시간 시세를 3개씩 동시에 받아요. {"종류:심볼": 시세 또는 {"error": ...}}"""
+    cfg = kis_config()
+    if cfg is None:
+        return {f"{k}:{s}": {"error": "한국투자증권 키가 설정되어 있지 않아요"} for k, s in specs}
+    known = us_exchange_cache()
+    results = {}
+    for _ in range(2):
+        try:
+            token = kis_token(cfg["env"], cfg["key"], cfg["secret"])
+        except Exception as e:
+            return {f"{k}:{s}": {"error": str(e)} for k, s in specs}
+        results, token_bad = {}, False
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = {(k, s): pool.submit(_quote_any, cfg, token, k, s, known) for k, s in specs}
+            for (k, s), fut in futures.items():
+                try:
+                    results[f"{k}:{s}"] = fut.result()
+                except KisTokenError:
+                    token_bad = True
+                except Exception as e:
+                    results[f"{k}:{s}"] = {"error": str(e)}
+        if not token_bad:
+            return results
+        kis_token.clear()
+    return results
+
+
+def now_text():
+    return datetime.now(KST).strftime("%H:%M:%S")
+
+
+@st.cache_data(ttl=3, show_spinner=False)
+def kis_price(code):
+    """국내주식 현재가(차트 화면용)."""
+    return {**kis_run(_quote_kr, code), "time": now_text()}
+
+
+@st.cache_data(ttl=3, show_spinner=False)
+def kis_index_price(code):
+    """국내지수 현재값(차트 화면용)."""
+    return {**kis_run(_quote_index, code), "time": now_text()}
+
+
+@st.cache_data(ttl=3, show_spinner=False)
+def kis_us_price(sym):
+    """미국 주식·ETF 현재가(차트 화면용)."""
+    return {**kis_run(_quote_us, sym, us_exchange_cache()), "time": now_text()}
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def kis_us_daily(sym, pages=3):
+    """미국 주식 일봉을 한국투자증권에서 받아요(한 번에 100거래일, 기준일을 당기며 pages번)."""
+    known = us_exchange_cache()
+    if sym not in known:
+        kis_us_price(sym)  # 거래소 코드를 먼저 찾아 둬요
+    excd = known.get(sym, "NAS")
+    rows, bymd = [], ""
+    for _ in range(pages):
+        body = kis_get(
+            "/uapi/overseas-price/v1/quotations/dailyprice", "HHDFS76240000",
+            {"AUTH": "", "EXCD": excd, "SYMB": sym, "GUBN": "0", "BYMD": bymd, "MODP": "1"},
+        )
+        page = [r for r in (body.get("output2") or []) if r.get("xymd")]
+        if not page:
+            break
+        rows += page
+        oldest = min(r["xymd"] for r in page)
+        bymd = (datetime.strptime(oldest, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
+        if len(page) < 100:
+            break
+        time.sleep(0.1)
+    if not rows:
+        raise RuntimeError("한국투자증권 일봉이 비어 있어요")
+    df = pd.DataFrame(
+        {
+            "Open": [_num(r, "open") for r in rows],
+            "High": [_num(r, "high") for r in rows],
+            "Low": [_num(r, "low") for r in rows],
+            "Close": [_num(r, "clos") for r in rows],
+            "Volume": [_num(r, "tvol") for r in rows],
+        },
+        index=pd.to_datetime([r["xymd"] for r in rows], format="%Y%m%d"),
+    )
+    return clean_ohlcv(df)
 
 
 @st.cache_data(ttl=10, show_spinner=False)
@@ -594,18 +985,32 @@ def market_hours():
     return now.weekday() < 5 and 8 <= now.hour < 20
 
 
+def any_market_hours():
+    """해외 시장까지 생각한 거래 시간: 평일 내내 + 토요일 아침 7시까지(미국 금요일 장)."""
+    now = datetime.now(KST)
+    return now.weekday() < 5 or (now.weekday() == 5 and now.hour < 7)
+
+
 # [화면 구성]
 # 관심종목은 이 기기의 브라우저(localStorage)에 저장해요. 앱을 닫았다 열어도 그대로 남아 있어요.
+# 예전 형식(v1: 국내주식 [이름, 코드] 목록)이 남아 있으면 읽어서 새 형식(그룹)으로 옮겨요.
 STORE_JS = """
 export default function(component) {
     const { data, setStateValue } = component;
-    const KEY = 'my-buy-check-watchlist-v1';
+    const KEY = 'my-buy-check-watchlist-v2';
+    const OLD_KEY = 'my-buy-check-watchlist-v1';
     let stored = null;
     try {
         if (data && typeof data.save === 'string') {
             window.localStorage.setItem(KEY, data.save);
         }
         stored = window.localStorage.getItem(KEY);
+        if (stored === null) {
+            const old = window.localStorage.getItem(OLD_KEY);
+            if (old !== null) {
+                stored = JSON.stringify({ v1: JSON.parse(old) });
+            }
+        }
     } catch (e) {
         return;
     }
@@ -616,21 +1021,200 @@ export default function(component) {
 """
 watchlist_store = st.components.v2.component("watchlist_store", js=STORE_JS)
 
+# 관심종목 표(트레이딩뷰 왓치리스트 모양). 줄을 누르면 그 종목 키를 'pick'으로 보내요.
+# 그룹 이름을 누르면 접히고, 접힌 상태는 이 기기에 기억해요.
+TABLE_CSS = """
+.wl { font-size: 13px; line-height: 1.25; font-variant-numeric: tabular-nums; }
+.hd, .row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.55fr) minmax(0, 1.15fr) minmax(0, 0.95fr) minmax(0, 0.85fr) minmax(0, 0.8fr);
+    column-gap: 6px;
+    align-items: center;
+}
+.hd { font-size: 11px; opacity: 0.6; padding: 2px 4px 6px; border-bottom: 1px solid rgba(128, 128, 128, 0.25); }
+.hd span:not(:first-child), .row span:not(.nm) { text-align: right; }
+.row {
+    padding: 10px 4px;
+    border-bottom: 1px solid rgba(128, 128, 128, 0.14);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+.row:hover, .row:active { background: rgba(128, 128, 128, 0.10); }
+.row.cur { background: rgba(229, 56, 59, 0.08); }
+.row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nm { font-weight: 600; }
+.nm em { font-style: normal; font-weight: 400; font-size: 9px; color: #D97706; margin-left: 3px; vertical-align: super; }
+.up { color: #E5383B; }
+.dn { color: #2D6BD8; }
+.fl { opacity: 0.6; }
+.vol { opacity: 0.75; }
+.grp { padding: 12px 4px 6px; font-size: 12px; font-weight: 600; opacity: 0.75; cursor: pointer; user-select: none; }
+.arw { display: inline-block; width: 14px; }
+.cnt { margin-left: 6px; font-weight: 400; opacity: 0.6; }
+"""
+TABLE_JS = """
+export default function(component) {
+    const { data, setTriggerValue, parentElement } = component;
+    if (!data || !data.groups) {
+        return;
+    }
+    const STORE = 'my-buy-check-collapsed-v1';
+    let collapsed = {};
+    try {
+        collapsed = JSON.parse(window.localStorage.getItem(STORE) || '{}') || {};
+    } catch (e) {
+        collapsed = {};
+    }
+    let root = parentElement.querySelector('.wl');
+    if (!root) {
+        root = document.createElement('div');
+        root.className = 'wl';
+        parentElement.appendChild(root);
+    }
+    const esc = function (s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+    };
+    const render = function () {
+        const parts = ['<div class="hd"><span>종목</span><span>현재가</span><span>대비</span><span>등락률</span><span>거래량</span></div>'];
+        data.groups.forEach(function (g) {
+            const closed = !!collapsed[g.name];
+            parts.push('<div class="grp" data-grp="' + esc(g.name) + '"><span class="arw">' + (closed ? '▸' : '▾') + '</span>'
+                + esc(g.name) + '<span class="cnt">' + g.rows.length + '</span></div>');
+            if (closed) {
+                return;
+            }
+            g.rows.forEach(function (r) {
+                const tone = r.dir > 0 ? 'up' : (r.dir < 0 ? 'dn' : 'fl');
+                parts.push('<div class="row' + (r.key === data.current ? ' cur' : '') + '" data-key="' + esc(r.key) + '">'
+                    + '<span class="nm">' + esc(r.name) + (r.delayed ? '<em>지연</em>' : '') + '</span>'
+                    + '<span>' + esc(r.price) + '</span>'
+                    + '<span class="' + tone + '">' + esc(r.chg) + '</span>'
+                    + '<span class="' + tone + '">' + esc(r.pct) + '</span>'
+                    + '<span class="vol">' + esc(r.vol) + '</span></div>');
+            });
+        });
+        root.innerHTML = parts.join('');
+        root.querySelectorAll('.grp').forEach(function (el) {
+            el.onclick = function () {
+                const name = el.getAttribute('data-grp');
+                collapsed[name] = !collapsed[name];
+                try {
+                    window.localStorage.setItem(STORE, JSON.stringify(collapsed));
+                } catch (e) {}
+                render();
+            };
+        });
+        root.querySelectorAll('.row').forEach(function (el) {
+            el.onclick = function () {
+                setTriggerValue('pick', el.getAttribute('data-key'));
+            };
+        });
+    };
+    render();
+}
+"""
+watch_table = st.components.v2.component("watch_table", css=TABLE_CSS, js=TABLE_JS)
+
+
+def item_key(item):
+    return f"{item['kind']}:{item['sym']}"
+
+
+def clean_item(raw):
+    """저장된 종목 하나를 확인해요. 형식이 이상하면 None."""
+    if not isinstance(raw, dict):
+        return None
+    kind, sym = str(raw.get("kind", "")), str(raw.get("sym", "")).strip()
+    if kind not in KINDS or not sym or len(sym) > 20:
+        return None
+    if kind == "kr" and not CODE_PATTERN.match(sym):
+        return None
+    if kind == "kr_index" and sym not in KR_INDEX:
+        return None
+    name = str(raw.get("name") or sym).strip()[:40] or sym
+    return {"name": name, "kind": kind, "sym": sym}
+
+
+def clean_groups(raw):
+    """저장된 그룹 목록을 확인해요. 형식이 이상하면 None."""
+    if not isinstance(raw, list):
+        return None
+    groups = []
+    for g in raw:
+        if not isinstance(g, dict) or not str(g.get("name") or "").strip():
+            continue
+        items, seen = [], set()
+        for it in g.get("items") or []:
+            it = clean_item(it)
+            if it and item_key(it) not in seen:
+                seen.add(item_key(it))
+                items.append(it)
+        groups.append({"name": str(g["name"]).strip()[:30], "items": items})
+    return groups
+
+
+def default_groups():
+    return json.loads(json.dumps(DEFAULT_GROUPS))  # 기본 목록을 건드리지 않게 복사해서 써요
+
+
+def migrate_v1(pairs):
+    """예전 관심종목(국내주식 이름·코드 목록)을 기본 그룹의 '국내주식' 자리에 넣어요."""
+    groups = default_groups()
+    stocks = []
+    for pair in pairs if isinstance(pairs, list) else []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            it = clean_item({"name": pair[0], "kind": "kr", "sym": str(pair[1])})
+            if it and all(item_key(it) != item_key(s) for s in stocks):
+                stocks.append(it)
+    for g in groups:
+        if g["name"] == "국내주식":
+            g["items"] = stocks
+    return groups
+
+
+def all_items(groups):
+    return [it for g in groups for it in g["items"]]
+
+
+def find_item(groups, key):
+    return next((it for it in all_items(groups) if item_key(it) == key), None)
+
+
+def first_stock(groups):
+    items = all_items(groups)
+    return next((it for it in items if it["kind"] == "kr"), items[0] if items else None)
+
+
+def default_group_name(item, names):
+    """새 종목을 넣을 그룹 기본값: 국내주식 → 국내주식, 미국 → 해외주식, 환율 → 외환, 선물·금리 → 선물·금리."""
+    if item["kind"] == "kr":
+        wanted = "국내주식"
+    elif item["kind"] == "us":
+        wanted = "해외주식"
+    elif item["sym"].endswith("=X"):
+        wanted = "외환"
+    elif item["sym"].endswith("=F") or item["sym"] in RATE_SYMBOLS:
+        wanted = "선물·금리"
+    else:
+        wanted = "지수"
+    return wanted if wanted in names else names[0]
+
 
 def init_state():
-    """처음 열었을 때 관심종목 목록과 지금 볼 종목을 정해요."""
+    """처음 열었을 때 관심종목 목록, 지금 볼 종목, 화면을 정해요."""
     ss = st.session_state
-    if "watchlist" not in ss:
-        ss.watchlist = dict(WATCHLIST)
+    if "groups" not in ss:
+        ss.groups = default_groups()
     if "current" not in ss:
-        first = next(iter(ss.watchlist.items()), None)
-        ss.current = {"code": first[1], "name": first[0], "market": None} if first else None
-    if "pick" not in ss:
-        ss.pick = ss.current["name"] if ss.current else None
+        ss.current = first_stock(ss.groups)
     if "query" not in ss:
         ss.query = ""
     if "timeframe" not in ss:
         ss.timeframe = "일봉"
+    if "view" not in ss:
+        ss.view = VIEWS[0]
 
 
 def sync_watchlist():
@@ -647,158 +1231,263 @@ def sync_watchlist():
     ss.watchlist_applied = stored
     ss.watchlist_seen = stored
     try:
-        restored = {str(n): str(c) for n, c in json.loads(stored)}
+        raw = json.loads(stored)
     except Exception:
+        return
+    migrated = isinstance(raw, dict) and "v1" in raw
+    if migrated:
+        groups = migrate_v1(raw["v1"])
+    else:
+        groups = clean_groups(raw.get("groups") if isinstance(raw, dict) else None)
+    if groups is None:
         return
     first_time = not ss.get("watchlist_restored")
     ss.watchlist_restored = True
-    ss.watchlist = restored
-    # 앱을 처음 열었을 때만, 아직 아무것도 누르지 않았다면 저장된 첫 종목부터 보여줘요
-    if first_time and restored and not ss.get("user_moved") and not ss.query.strip():
-        name, code = next(iter(restored.items()))
-        ss.current = {"code": code, "name": name, "market": None}
-        ss.pick = name
+    ss.groups = groups
+    if migrated:
+        save_watchlist()  # 새 형식으로 다시 저장해 둬요
+    if first_time and not ss.get("user_moved"):
+        ss.current = first_stock(groups)
 
 
 def save_watchlist():
     ss = st.session_state
-    ss.watchlist_save = json.dumps(list(ss.watchlist.items()), ensure_ascii=False)
+    ss.watchlist_save = json.dumps({"groups": ss.groups}, ensure_ascii=False)
     ss.watchlist_seen = ss.watchlist_save
     ss.watchlist_restored = True
 
 
-def on_pick():
-    """관심종목 버튼을 누르면 검색어를 지우고 그 종목으로 바로 바꿔요."""
+def open_chart(item):
+    """그 종목 차트 화면으로 넘어가요."""
     ss = st.session_state
+    ss.current = dict(item)
     ss.user_moved = True
-    name = ss.pick
-    if name is None:  # 이미 고른 버튼을 다시 눌러 선택이 풀리면 원래대로 되돌려요
-        cur = ss.current
-        ss.pick = cur["name"] if cur and cur["name"] in ss.watchlist else None
-        return
-    ss.current = {"code": ss.watchlist[name], "name": name, "market": None}
+    ss.view = VIEWS[1]
     ss.query = ""
 
 
-def on_query():
-    st.session_state.user_moved = True
-    if st.session_state.query.strip():
-        st.session_state.pick = None  # 검색한 종목을 보는 동안에는 관심종목 선택 표시를 꺼요
-
-
-def add_current():
+def add_item(item):
+    """지금 종목을 고른 그룹에 넣어요(이미 있으면 그대로 둬요)."""
     ss = st.session_state
     ss.user_moved = True
-    cur = ss.current
-    ss.watchlist = {**ss.watchlist, cur["name"]: cur["code"]}
+    groups = [dict(g, items=list(g["items"])) for g in ss.groups] or [{"name": "관심종목", "items": []}]
+    if find_item(groups, item_key(item)) is None:
+        target = ss.get("add_group")
+        group = next((g for g in groups if g["name"] == target), groups[0])
+        group["items"].append({"name": item["name"], "kind": item["kind"], "sym": item["sym"]})
+    ss.groups = groups
     save_watchlist()
-    ss.query = ""
-    ss.pick = cur["name"]
 
 
-def remove_current():
+def remove_item(key):
     ss = st.session_state
     ss.user_moved = True
-    cur = ss.current
-    ss.watchlist = {n: c for n, c in ss.watchlist.items() if c != cur["code"]}
+    ss.groups = [dict(g, items=[it for it in g["items"] if item_key(it) != key]) for g in ss.groups]
     save_watchlist()
-    ss.pick = None
 
 
-def search_stock(query):
-    """검색어(이름 또는 코드)를 (코드, 이름, 시장)으로 바꿔요. 못 찾으면 None을 돌려줘요."""
-    watchlist = st.session_state.watchlist
-    code_like = query.upper()
-    if CODE_PATTERN.match(code_like):
-        name = next((n for n, c in watchlist.items() if c == code_like), code_like)
-        market = None
+US_TICKER = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")  # NVDA, BRK.B
+YAHOO_SYMBOL = re.compile(r"^[\^A-Z0-9][A-Z0-9.\-=\^]{0,15}$")  # ^GSPC, KRW=X, GC=F, BTC-USD
+
+
+def korean_matches(query, quiet=False):
+    """상장 종목 목록에서 이름으로 찾아요. [(종목, 표시 글자, 이름이 똑같은지)]"""
+    try:
+        lst = load_listing()
+    except Exception:
+        if not quiet:
+            st.warning("지금은 종목명 검색이 안 돼요. 6자리 종목코드로 입력해 주세요.")
+        return []
+    matches = lst[lst["Name"].str.contains(query, case=False, regex=False, na=False)]
+    if matches.empty:
+        return []
+    # 이름이 정확히 같은 종목을 맨 앞에, 나머지는 시가총액 큰 순서로 (예: 'LG' → LG, 그다음 LG가 들어간 종목들)
+    exact = matches["Name"].str.upper() == query.upper()
+    matches = pd.concat([matches[exact], matches[~exact].sort_values("Marcap", ascending=False)]).head(30)
+    flags = (matches["Name"].str.upper() == query.upper()).tolist()
+    return [
+        ({"name": r.Name, "kind": "kr", "sym": r.Code, "market": r.Market}, f"{r.Name} ({r.Code})", flag)
+        for r, flag in zip(matches.itertuples(), flags)
+    ]
+
+
+def search_any(query):
+    """검색어로 종목을 찾아요. 국내는 이름·6자리 코드, 해외는 티커·야후 심볼. 고른 종목 또는 None."""
+    q = query.strip()
+    up = q.upper()
+    if CODE_PATTERN.match(up):
+        name, market = up, None
         try:
             lst = load_listing()
-            hit = lst[lst["Code"] == code_like]
+            hit = lst[lst["Code"] == up]
             if len(hit):
                 name, market = hit["Name"].iloc[0], hit["Market"].iloc[0]
         except Exception:
             pass  # 목록을 못 받아도 코드만으로 시세는 볼 수 있어요
-        return code_like, name, market
+        return {"name": name, "kind": "kr", "sym": up, "market": market}
 
-    if query in watchlist:
-        return watchlist[query], query, None
-
-    try:
-        lst = load_listing()
-    except Exception:
-        st.warning("지금은 종목명 검색이 안 돼요. 6자리 종목코드로 입력해 주세요.")
+    kr = korean_matches(q, quiet=q.isascii())
+    options = [(it, label) for it, label, exact in kr if exact]
+    if q.isascii():
+        if US_TICKER.match(up):
+            options.append(({"name": up, "kind": "us", "sym": up}, f"{up} · 미국 주식·ETF (실시간)"))
+        if YAHOO_SYMBOL.match(up):
+            options.append(({"name": up, "kind": "yahoo", "sym": up}, f"{up} · 야후 심볼 (지수·환율·선물, 지연)"))
+    options += [(it, label) for it, label, exact in kr if not exact]
+    if not options:
+        st.warning(f"'{q}'(으)로 찾은 종목이 없어요. 국내는 이름이나 6자리 코드, 해외는 티커(예: NVDA)로 입력해 주세요.")
         return None
-
-    matches = lst[lst["Name"].str.contains(query, case=False, regex=False, na=False)]
-    if matches.empty:
-        st.warning(f"'{query}'(으)로 찾은 종목이 없어요. 이름을 확인하거나 6자리 코드로 입력해 주세요.")
-        return None
-    # 이름이 정확히 같은 종목을 맨 앞에, 나머지는 시가총액 큰 순서로 (예: 'LG' → LG, 그다음 LG가 들어간 종목들)
-    exact = matches["Name"].str.upper() == query.upper()
-    matches = pd.concat([matches[exact], matches[~exact].sort_values("Marcap", ascending=False)]).head(30)
-    if len(matches) == 1:
-        row = matches.iloc[0]
-        return row["Code"], row["Name"], row["Market"]
-    labels = [f"{r.Name} ({r.Code})" for r in matches.itertuples()]
-    chosen = st.selectbox(f"'{query}' 검색 결과", labels)
-    row = matches.iloc[labels.index(chosen)]
-    return row["Code"], row["Name"], row["Market"]
+    if len(options) == 1:
+        return options[0][0]
+    labels = [label for _, label in options]
+    chosen = st.selectbox(f"'{q}' 검색 결과", labels)
+    return options[labels.index(chosen)][0]
 
 
-def pick_stock():
-    """관심종목 버튼 + 검색창. 지금 볼 종목 (코드, 이름, 시장)을 돌려줘요."""
+def watchlist_quotes(items, live):
+    """표에 넣을 시세. 실시간(한국투자증권)을 먼저, 안 되면 지연 시세(야후·일봉)로 채워요. (시세, 오류)"""
+    quotes, errors = {}, {}
+    realtime = sorted({(it["kind"], it["sym"]) for it in items if live and it["kind"] in REALTIME_KINDS})
+    if realtime:
+        try:
+            got = kis_quotes(tuple(realtime))
+        except Exception as e:
+            got = {f"{k}:{s}": {"error": str(e)} for k, s in realtime}
+        for key, q in got.items():
+            if "error" in q:
+                errors[key] = q["error"]
+            else:
+                quotes[key] = {**q, "delayed": False}
+
+    yahoo = sorted({it["sym"] for it in items if it["kind"] == "yahoo" or (it["kind"] == "us" and item_key(it) not in quotes)})
+    if yahoo:
+        try:
+            got = yahoo_quotes(tuple(yahoo))
+        except Exception as e:
+            got = {s: {"error": f"yfinance: {e}"} for s in yahoo}
+        for it in items:
+            key = item_key(it)
+            if it["kind"] not in ("yahoo", "us") or key in quotes:
+                continue
+            q = got.get(it["sym"]) or {"error": "시세가 없어요"}
+            if "error" in q:
+                errors[key] = errors.get(key, q["error"]) if it["kind"] == "us" else q["error"]
+            else:
+                quotes[key] = {**q, "delayed": True}
+                errors.pop(key, None)
+
+    for it in items:  # 국내주식·지수인데 실시간이 없으면 일봉 마지막 값으로
+        key = item_key(it)
+        if key in quotes or it["kind"] not in ("kr", "kr_index"):
+            continue
+        try:
+            daily, _ = load_history(it)
+            quotes[key] = {**daily_quote(daily), "delayed": True}
+            errors.pop(key, None)
+        except Exception as e:
+            errors.setdefault(key, str(e))
+    return quotes, errors
+
+
+def table_data(groups, quotes, current):
+    """표에 그릴 글자들을 미리 만들어요(숫자 모양은 파이썬에서 정해요)."""
+    out = []
+    for g in groups:
+        rows = []
+        for it in g["items"]:
+            key = item_key(it)
+            row = {"key": key, "name": it["name"], "price": "—", "chg": "", "pct": "", "vol": "", "dir": 0, "delayed": False}
+            q = quotes.get(key)
+            if q and q.get("price") is not None and pd.notna(q["price"]):
+                d = price_decimals(it, q["price"])
+                chg, pct = q.get("change", np.nan), q.get("pct", np.nan)
+                row.update(
+                    price=fmt_num(q["price"], d),
+                    chg="" if pd.isna(chg) else fmt_num(chg, d, signed=True),
+                    pct="" if pd.isna(pct) else f"{pct:+.2f}%",
+                    vol="" if it["kind"] == "kr_index" else fmt_volume(q.get("volume")),
+                    dir=0 if pd.isna(chg) else int(np.sign(chg)),
+                    delayed=bool(q.get("delayed")),
+                )
+            rows.append(row)
+        out.append({"name": g["name"], "rows": rows})
+    return {"groups": out, "current": current}
+
+
+def watchlist_table(live):
+    """관심종목 표. 거래 시간에는 이 부분만 몇 초마다 새로 그려요."""
     ss = st.session_state
-    names = list(ss.watchlist)
-    if ss.pick not in names:
-        ss.pick = None
-    if names:
-        st.pills("관심종목", names, key="pick", on_change=on_pick)
-    else:
-        st.caption("관심종목이 비어 있어요. 종목을 검색한 뒤 '관심종목에 추가'를 눌러 보세요.")
+    items = all_items(ss.groups)
+    if not items:
+        st.info("관심종목이 비어 있어요. 위에서 종목을 검색해 차트를 연 뒤 ⭐ 버튼으로 넣어 보세요.")
+        return
+    quotes, errors = watchlist_quotes(items, live)
+    current = item_key(ss.current) if ss.current else None
+    result = watch_table(data=table_data(ss.groups, quotes, current), key="watch_table", on_pick_change=lambda: None)
+    picked = getattr(result, "pick", None)
+    if picked:
+        item = find_item(ss.groups, picked)
+        if item:
+            ss.current = dict(item)
+            ss.user_moved = True
+            ss.view_next = VIEWS[1]
+            st.rerun(scope="app")
+    note = "종목을 누르면 차트로 넘어가요 · 그룹 이름을 누르면 접혀요"
+    if not live:
+        note += " · 한국투자증권 키가 없어서 모두 지연 시세예요"
+    st.caption(f"{now_text()} 기준 · {note}")
+    if errors:
+        names = {item_key(it): it["name"] for it in items}
+        with st.expander(f"시세를 못 받은 종목 {len(errors)}개"):
+            for key, err in errors.items():
+                st.caption(f"{names.get(key, key)}: {err}")
+
+
+def watchlist_view(live):
+    """관심종목 화면: 검색창 + 그룹별 표."""
     st.text_input(
-        "다른 종목 검색",
+        "종목 검색",
         key="query",
-        on_change=on_query,
-        placeholder="종목명 또는 6자리 코드 (예: 현대차, 005380)",
-        help="검색한 종목은 '관심종목에 추가' 버튼으로 목록에 넣을 수 있어요.",
+        placeholder="종목 검색 (예: 현대차, 005380, NVDA, ^GSPC)",
+        label_visibility="collapsed",
+        help="국내 주식은 이름이나 6자리 코드, 미국 주식·ETF는 티커, 지수·환율·선물은 야후 심볼"
+        "(예: ^GSPC, KRW=X, GC=F)로 찾아요.",
+    )
+    query = st.session_state.query.strip()
+    if query:
+        found = search_any(query)
+        if found:
+            st.button(f"📈 {found['name']} 차트 보기", on_click=open_chart, args=(found,), type="primary")
+    refresh = TABLE_REFRESH_SECONDS if any_market_hours() else None
+    st.fragment(watchlist_table, run_every=refresh)(live)
+    st.caption(
+        "실시간: 국내주식·코스피·코스닥·미국 주식·ETF(한국투자증권) · "
+        "'지연' 표시: 야후 파이낸스(지수·환율·선물·금리, 최대 15분쯤 늦어요)"
     )
 
-    query = ss.query.strip()
-    if query:
-        found = search_stock(query)
-        if found is None:
-            return None
-        code, name, market = found
-        ss.current = {"code": code, "name": name, "market": market}
-    if not ss.current:
-        st.info("관심종목을 고르거나 종목을 검색해 주세요.")
-        return None
-    return ss.current["code"], ss.current["name"], ss.current["market"]
 
-
-def show_price(daily, price=None):
+def show_price(item, daily, price=None):
     """종목 이름 아래 가격 한 줄."""
     if price:
         close = price["price"]
-        base = price["base"] or daily["Close"].iloc[-2]
+        base = price.get("base") or daily["Close"].iloc[-2]
         label = f"실시간 · {price['time']}"
     else:
         close, base = daily["Close"].iloc[-1], daily["Close"].iloc[-2]
-        label = f"{daily.index[-1]:%Y-%m-%d} 기준"
+        label = f"{daily.index[-1]:%Y-%m-%d} 기준" + (" · 지연 시세" if item["kind"] == "yahoo" else "")
     change = close - base
     pct = change / base * 100
-
+    unit = "원" if item["kind"] == "kr" else ""
     st.metric(
         label,
-        f"{close:,.0f}원",
-        delta=f"{change:+,.0f}원 ({pct:+.2f}%)",
+        price_text(item, close),
+        delta=f"{fmt_num(change, price_decimals(item, close), signed=True)}{unit} ({pct:+.2f}%)",
         delta_color="red" if change > 0 else "blue" if change < 0 else "gray",
         delta_arrow="up" if change > 0 else "down" if change < 0 else "off",
     )
 
 
-def show_cards(ind, timeframe, source, peak_label, peak, peak_day, dd_now):
+def show_cards(item, ind, timeframe, source, peak_label, peak, peak_day, dd_now):
     """차트 아래 네 가지 체크 카드: MACD, MACD OSC, 거래량, 고점 대비."""
     unit = BAR_UNIT[timeframe]
     last, prev = ind.iloc[-1], ind.iloc[-2]
@@ -827,22 +1516,26 @@ def show_cards(ind, timeframe, source, peak_label, peak, peak_day, dd_now):
         )
         st.caption(last_cross(ind))
     with c3:
-        avg = last["VolPrev20"]
-        ratio = last["Volume"] / avg if avg and avg > 0 else np.nan
-        st.metric(
-            "거래량 (마지막 봉)",
-            f"{last['Volume']:,.0f}",
-            delta="평균 계산 불가" if pd.isna(ratio) else f"직전 20{unit} 평균의 {ratio:.1f}배",
-            delta_color="orange" if (not pd.isna(ratio) and ratio >= 1.5) else "gray",
-            delta_arrow="off",
-            border=True,
-        )
-        st.caption("장중에는 아직 다 쌓이지 않아 낮게 보일 수 있어요")
+        if ind["Volume"].tail(60).sum() > 0:
+            avg = last["VolPrev20"]
+            ratio = last["Volume"] / avg if avg and avg > 0 else np.nan
+            st.metric(
+                "거래량 (마지막 봉)",
+                f"{last['Volume']:,.0f}",
+                delta="평균 계산 불가" if pd.isna(ratio) else f"직전 20{unit} 평균의 {ratio:.1f}배",
+                delta_color="orange" if (not pd.isna(ratio) and ratio >= 1.5) else "gray",
+                delta_arrow="off",
+                border=True,
+            )
+            st.caption("장중에는 아직 다 쌓이지 않아 낮게 보일 수 있어요")
+        else:
+            st.metric("거래량 (마지막 봉)", "-", delta="거래량 정보 없음", delta_color="gray", delta_arrow="off", border=True)
+            st.caption("지수·환율·금리는 거래량을 주지 않는 경우가 많아요")
     with c4:
         st.metric(
             f"고점 대비 ({peak_label})",
             f"{dd_now:.1f}%",
-            delta=f"최고가 {peak:,.0f}원",
+            delta=f"최고가 {price_text(item, peak)}",
             delta_color="gray",
             delta_arrow="off",
             border=True,
@@ -850,14 +1543,20 @@ def show_cards(ind, timeframe, source, peak_label, peak, peak_day, dd_now):
         st.caption(f"최고가 날짜 {peak_day:%Y-%m-%d}")
 
 
-def show_body(code, daily, source, live, peak_label, params, interactive):
-    """가격 → 봉 단위 → 차트 → 체크 카드 순서로 보여 줘요. 실시간 모드의 장중에는 이 부분만 몇 초마다 새로 그려요."""
+def show_body(item, daily, source, live, peak_label, params, interactive):
+    """가격 → 봉 단위 → 차트 → 체크 카드 순서로 보여 줘요. 실시간 모드의 거래 시간에는 이 부분만 몇 초마다 새로 그려요."""
     fast, slow, signal = params
+    kind, sym = item["kind"], item["sym"]
     price = None
-    if live:
+    if live and kind in REALTIME_KINDS:
         try:
-            price = kis_price(code)
-            daily = merge_live_daily(daily, kis_daily_recent(code, price["market"]))
+            if kind == "kr":
+                price = kis_price(sym)
+                daily = merge_live_daily(daily, kis_daily_recent(sym, price["market"]))
+            elif kind == "kr_index":
+                price = kis_index_price(sym)
+            else:
+                price = kis_us_price(sym)
             source = "한국투자증권 실시간 + " + source
         except Exception as e:
             st.warning(f"실시간 시세를 받지 못해 일봉 데이터로 보여줘요. ({e})")
@@ -865,20 +1564,22 @@ def show_body(code, daily, source, live, peak_label, params, interactive):
     if len(daily) < 3:
         st.warning("데이터가 너무 적어서 지표를 계산할 수 없어요.")
         return
-    show_price(daily, price)
+    show_price(item, daily, price)
 
     # 봉 단위는 가격 바로 아래에 둬요. 여기서 바꾸면 이 부분만 다시 그려서 금방 바뀌어요.
-    timeframes = LIVE_TIMEFRAMES if live else TIMEFRAMES
+    timeframes = LIVE_TIMEFRAMES if (live and kind == "kr") else TIMEFRAMES
     if st.session_state.get("timeframe") not in timeframes:
         st.session_state.timeframe = "일봉"
-    timeframe = st.segmented_control("봉 단위", timeframes, required=True, key="timeframe") or "일봉"
+    timeframe = st.segmented_control(
+        "봉 단위", timeframes, required=True, key="timeframe", persist_state="session"
+    ) or "일봉"
     if timeframe == "15분봉" and price is None:
         st.info("15분봉은 실시간 시세가 연결됐을 때만 볼 수 있어서 일봉으로 보여줘요.")
         timeframe = "일봉"
 
     if timeframe == "15분봉":
         try:
-            bars = to_minutes(kis_recent_minutes(code, price["market"]), 15)
+            bars = to_minutes(kis_recent_minutes(sym, price["market"]), 15)
         except Exception as e:
             st.warning(f"15분봉을 받지 못했어요. ({e})")
             return
@@ -888,7 +1589,7 @@ def show_body(code, daily, source, live, peak_label, params, interactive):
         ind = add_indicators(bars, fast, slow, signal)
     else:
         ind = add_indicators(to_timeframe(daily, timeframe), fast, slow, signal)
-    if len(ind) < 3 or len(daily) < 3:
+    if len(ind) < 3:
         st.warning("데이터가 너무 적어서 지표를 계산할 수 없어요.")
         return
     if len(ind) < slow + signal:
@@ -903,23 +1604,26 @@ def show_body(code, daily, source, live, peak_label, params, interactive):
 
     if timeframe == "15분봉":
         period = st.segmented_control(
-            "차트 기간", list(MINUTE_PERIODS), default=DEFAULT_PERIOD[timeframe], required=True, key="period_15분봉"
+            "차트 기간", list(MINUTE_PERIODS), default=DEFAULT_PERIOD[timeframe], required=True,
+            key="period_15분봉", persist_state="session",
         ) or DEFAULT_PERIOD[timeframe]
         days = pd.Index(ind.index.normalize().unique())[-MINUTE_PERIODS[period]:]
         view = ind[ind.index.normalize().isin(days)]
     else:
         period = st.segmented_control(
-            "차트 기간", list(PERIODS), default=DEFAULT_PERIOD[timeframe], required=True, key=f"period_{timeframe}"
+            "차트 기간", list(PERIODS), default=DEFAULT_PERIOD[timeframe], required=True,
+            key=f"period_{timeframe}", persist_state="session",
         ) or DEFAULT_PERIOD[timeframe]
         since = ind.index[-1] - pd.DateOffset(months=PERIODS[period])
         view = ind[ind.index > since]
     if len(view) < 2:
         view = ind.tail(2)
 
-    fig = build_figure(view, timeframe, params, interactive)
+    decimals = price_decimals(item, float(view["Close"].iloc[-1]))
+    fig = build_figure(view, timeframe, params, interactive, decimals=decimals)
     st.plotly_chart(fig, config={"displayModeBar": interactive, "scrollZoom": interactive, "displaylogo": False})
 
-    show_cards(ind, timeframe, source, peak_label, peak, peak_day, float(dd.iloc[-1]))
+    show_cards(item, ind, timeframe, source, peak_label, peak, peak_day, float(dd.iloc[-1]))
     st.caption(
         "지표는 과거 가격으로 계산한 참고값이에요. 매매 판단과 책임은 본인에게 있어요.  \n"
         "데이터 출처에 따라 증권사 앱 시세(특히 NXT 시간외까지 합친 통합시세)와 값이 조금 다를 수 있고, "
@@ -927,33 +1631,53 @@ def show_body(code, daily, source, live, peak_label, params, interactive):
     )
 
 
-def main():
-    st.set_page_config(page_title="내 매수 체크 차트", page_icon="📈", layout="centered")
-    st.markdown("### 📈 내 매수 체크 차트")  # 폰에서 한 줄에 들어가는 크기
-    init_state()
-    sync_watchlist()
+def title_of(item):
+    if item["kind"] in ("kr", "yahoo") and item["name"] != item["sym"]:
+        return f"{item['name']} ({item['sym']})"
+    return item["name"]
 
-    target = pick_stock()
-    if target is None:
+
+def star_buttons(item):
+    """관심종목에 있으면 '빼기', 없으면 그룹을 골라 '추가'."""
+    ss = st.session_state
+    key = item_key(item)
+    if find_item(ss.groups, key):
+        st.button("☆ 관심종목에서 빼기", on_click=remove_item, args=(key,), key="watchlist_remove")
         return
-    code, name, market = target
-    live = kis_config() is not None
+    names = [g["name"] for g in ss.groups] or ["관심종목"]
+    with st.popover("⭐ 관심종목에 추가", type="primary"):
+        st.selectbox("넣을 그룹", names, index=names.index(default_group_name(item, names)), key="add_group")
+        st.button("추가", on_click=add_item, args=(item,), key="watchlist_add", type="primary")
+
+
+def chart_view(live):
+    """차트 화면: 종목 이름·가격·봉 단위·차트·카드. 설정은 맨 아래."""
+    ss = st.session_state
+    item = ss.current
+    if not item:
+        st.info("관심종목 화면에서 종목을 골라 주세요.")
+        return
 
     # 종목 이름·가격·차트·카드가 들어갈 자리를 먼저 잡아 두고, 설정은 그 아래(맨 밑)에 둬요.
     main_area = st.container()
     with st.expander("설정"):
-        peak_label = st.selectbox("고점 기준 기간", list(PEAK_WINDOWS), index=len(PEAK_WINDOWS) - 1)
+        peak_label = st.selectbox(
+            "고점 기준 기간", list(PEAK_WINDOWS), index=len(PEAK_WINDOWS) - 1, key="peak_label", persist_state="session"
+        )
         c1, c2, c3 = st.columns(3)
-        fast = int(c1.number_input("MACD 단기", min_value=2, max_value=60, value=MACD_FAST))
-        slow = int(c2.number_input("MACD 장기", min_value=3, max_value=120, value=MACD_SLOW))
-        signal = int(c3.number_input("시그널", min_value=2, max_value=60, value=MACD_SIGNAL))
+        fast = int(c1.number_input("MACD 단기", min_value=2, max_value=60, value=MACD_FAST, key="macd_fast", persist_state="session"))
+        slow = int(c2.number_input("MACD 장기", min_value=3, max_value=120, value=MACD_SLOW, key="macd_slow", persist_state="session"))
+        signal = int(c3.number_input("시그널", min_value=2, max_value=60, value=MACD_SIGNAL, key="macd_signal", persist_state="session"))
         interactive = st.toggle(
             "차트 확대·이동 켜기",
             value=False,
+            key="interactive",
+            persist_state="session",
             help="켜면 드래그로 차트를 옮기고 확대할 수 있어요. 폰에서는 꺼 두는 게 화면을 내리기 편해요.",
         )
         if st.button("시세 다시 받기"):
-            for cached in (load_prices, kis_price, kis_daily_recent, kis_today_minutes):
+            for cached in (load_prices, yahoo_history, kr_index_history, yahoo_quotes, kis_quotes,
+                           kis_price, kis_index_price, kis_us_price, kis_daily_recent, kis_today_minutes):
                 cached.clear()
 
     with main_area:
@@ -963,32 +1687,40 @@ def main():
 
         with st.spinner("시세 불러오는 중..."):
             try:
-                daily, source = load_prices(code, market)
+                daily, source = load_history(item)
             except Exception as e:
-                st.error(f"{name}({code}) 시세를 받아오지 못했어요. 코드를 확인하거나 잠시 뒤 다시 열어 주세요.")
+                st.subheader(title_of(item))
+                st.error(f"{item['name']}({item['sym']}) 시세를 받아오지 못했어요. 코드나 티커를 확인하거나 잠시 뒤 다시 열어 주세요.")
                 with st.expander("자세한 오류 내용"):
                     st.code(str(e))
+                star_buttons(item)
                 return
 
-        st.subheader(f"{name} ({code})")
-        if code in st.session_state.watchlist.values():
-            st.button("☆ 관심종목에서 빼기", on_click=remove_current, key="watchlist_remove")
-        else:
-            st.button("⭐ 관심종목에 추가", on_click=add_current, key="watchlist_add", type="primary")
-
-        refresh = REFRESH_SECONDS if live and market_hours() else None
+        st.subheader(title_of(item))
+        star_buttons(item)
+        open_now = market_hours() if item["kind"] in ("kr", "kr_index") else any_market_hours()
+        refresh = REFRESH_SECONDS if live and item["kind"] in REALTIME_KINDS and open_now else None
         if refresh:
-            st.caption(f"🔴 실시간 · 장중에는 {refresh}초마다 저절로 새로 받아요")
+            st.caption(f"🔴 실시간 · {refresh}초마다 저절로 새로 받아요")
         body = st.fragment(show_body, run_every=refresh)
-        body(code, daily, source, live, peak_label, (fast, slow, signal), interactive)
+        body(item, daily, source, live, peak_label, (fast, slow, signal), interactive)
 
-    # 다른 관심종목 시세를 미리 받아 둬서, 버튼을 누르면 바로 바뀌게 해요
-    for other in st.session_state.watchlist.values():
-        if other != code:
-            try:
-                load_prices(other)
-            except Exception:
-                pass
+
+def main():
+    st.set_page_config(page_title="내 매수 체크 차트", page_icon="📈", layout="centered")
+    st.markdown("### 📈 내 매수 체크 차트")  # 폰에서 한 줄에 들어가는 크기
+    init_state()
+    sync_watchlist()
+    live = kis_config() is not None
+
+    ss = st.session_state
+    if "view_next" in ss:  # 표에서 종목을 눌렀을 때 차트 화면으로
+        ss.view = ss.pop("view_next")
+    view = st.segmented_control("화면", VIEWS, key="view", required=True, label_visibility="collapsed") or VIEWS[0]
+    if view == VIEWS[1]:
+        chart_view(live)
+    else:
+        watchlist_view(live)
 
 
 if __name__ == "__main__":
