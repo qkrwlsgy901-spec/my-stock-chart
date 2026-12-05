@@ -12,6 +12,7 @@
 지표는 과거 가격으로 계산한 참고값이에요. 매매 판단과 책임은 본인에게 있어요.
 """
 
+import json
 import re
 from datetime import date, timedelta
 
@@ -327,25 +328,112 @@ def build_figure(view, timeframe, params, interactive=False):
 
 
 # [화면 구성]
-def pick_stock():
-    """관심종목 버튼 + 검색창. (코드, 이름, 시장) 또는 None을 돌려줘요."""
-    names = list(WATCHLIST)
-    pick = st.pills("관심종목", names, default=names[0], required=True, key="pick") if names else None
-    query = st.text_input(
-        "다른 종목 검색",
-        placeholder="종목명 또는 6자리 코드 (예: 현대차, 005380)",
-        help="비워 두면 위에서 고른 관심종목을 보여줘요.",
-    ).strip()
+# 관심종목은 이 기기의 브라우저(localStorage)에 저장해요. 앱을 닫았다 열어도 그대로 남아 있어요.
+STORE_JS = """
+export default function(component) {
+    const { data, setStateValue } = component;
+    const KEY = 'my-buy-check-watchlist-v1';
+    let stored = null;
+    try {
+        if (data && typeof data.save === 'string') {
+            window.localStorage.setItem(KEY, data.save);
+        }
+        stored = window.localStorage.getItem(KEY);
+    } catch (e) {
+        return;
+    }
+    if (stored !== null && stored !== (data ? data.seen : null)) {
+        setStateValue('stored', stored);
+    }
+}
+"""
+watchlist_store = st.components.v2.component("watchlist_store", js=STORE_JS)
 
-    if not query:
-        if pick:
-            return WATCHLIST[pick], pick, None
-        st.info("관심종목을 고르거나 종목을 검색해 주세요.")
-        return None
 
+def init_state():
+    """처음 열었을 때 관심종목 목록과 지금 볼 종목을 정해요."""
+    ss = st.session_state
+    if "watchlist" not in ss:
+        ss.watchlist = dict(WATCHLIST)
+    if "current" not in ss:
+        first = next(iter(ss.watchlist.items()), None)
+        ss.current = {"code": first[1], "name": first[0], "market": None} if first else None
+    if "pick" not in ss:
+        ss.pick = ss.current["name"] if ss.current else None
+    if "query" not in ss:
+        ss.query = ""
+
+
+def sync_watchlist():
+    """브라우저에 저장된 관심종목을 불러오고, 바뀐 목록은 다시 저장해요."""
+    ss = st.session_state
+    result = watchlist_store(
+        key="watchlist_store",
+        data={"save": ss.pop("watchlist_save", None), "seen": ss.get("watchlist_seen")},
+        on_stored_change=lambda: None,
+    )
+    stored = getattr(result, "stored", None)
+    if not stored or stored == ss.get("watchlist_seen"):
+        return
+    ss.watchlist_seen = stored
+    try:
+        restored = {str(n): str(c) for n, c in json.loads(stored)}
+    except Exception:
+        return
+    first_time = not ss.get("watchlist_restored")
+    ss.watchlist_restored = True
+    ss.watchlist = restored
+    if first_time and restored and not ss.query.strip():  # 처음 열 때는 저장된 첫 종목부터 보여줘요
+        name, code = next(iter(restored.items()))
+        ss.current = {"code": code, "name": name, "market": None}
+        ss.pick = name
+
+
+def save_watchlist():
+    ss = st.session_state
+    ss.watchlist_save = json.dumps(list(ss.watchlist.items()), ensure_ascii=False)
+
+
+def on_pick():
+    """관심종목 버튼을 누르면 검색어를 지우고 그 종목으로 바로 바꿔요."""
+    ss = st.session_state
+    name = ss.pick
+    if name is None:  # 이미 고른 버튼을 다시 눌러 선택이 풀리면 원래대로 되돌려요
+        cur = ss.current
+        ss.pick = cur["name"] if cur and cur["name"] in ss.watchlist else None
+        return
+    ss.current = {"code": ss.watchlist[name], "name": name, "market": None}
+    ss.query = ""
+
+
+def on_query():
+    if st.session_state.query.strip():
+        st.session_state.pick = None  # 검색한 종목을 보는 동안에는 관심종목 선택 표시를 꺼요
+
+
+def add_current():
+    ss = st.session_state
+    cur = ss.current
+    ss.watchlist = {**ss.watchlist, cur["name"]: cur["code"]}
+    save_watchlist()
+    ss.query = ""
+    ss.pick = cur["name"]
+
+
+def remove_current():
+    ss = st.session_state
+    cur = ss.current
+    ss.watchlist = {n: c for n, c in ss.watchlist.items() if c != cur["code"]}
+    save_watchlist()
+    ss.pick = None
+
+
+def search_stock(query):
+    """검색어(이름 또는 코드)를 (코드, 이름, 시장)으로 바꿔요. 못 찾으면 None을 돌려줘요."""
+    watchlist = st.session_state.watchlist
     code_like = query.upper()
     if CODE_PATTERN.match(code_like):
-        name = next((n for n, c in WATCHLIST.items() if c == code_like), code_like)
+        name = next((n for n, c in watchlist.items() if c == code_like), code_like)
         market = None
         try:
             lst = load_listing()
@@ -356,8 +444,8 @@ def pick_stock():
             pass  # 목록을 못 받아도 코드만으로 시세는 볼 수 있어요
         return code_like, name, market
 
-    if query in WATCHLIST:
-        return WATCHLIST[query], query, None
+    if query in watchlist:
+        return watchlist[query], query, None
 
     try:
         lst = load_listing()
@@ -381,6 +469,37 @@ def pick_stock():
     return row["Code"], row["Name"], row["Market"]
 
 
+def pick_stock():
+    """관심종목 버튼 + 검색창. 지금 볼 종목 (코드, 이름, 시장)을 돌려줘요."""
+    ss = st.session_state
+    names = list(ss.watchlist)
+    if ss.pick not in names:
+        ss.pick = None
+    if names:
+        st.pills("관심종목", names, key="pick", on_change=on_pick)
+    else:
+        st.caption("관심종목이 비어 있어요. 종목을 검색한 뒤 '관심종목에 추가'를 눌러 보세요.")
+    st.text_input(
+        "다른 종목 검색",
+        key="query",
+        on_change=on_query,
+        placeholder="종목명 또는 6자리 코드 (예: 현대차, 005380)",
+        help="검색한 종목은 '관심종목에 추가' 버튼으로 목록에 넣을 수 있어요.",
+    )
+
+    query = ss.query.strip()
+    if query:
+        found = search_stock(query)
+        if found is None:
+            return None
+        code, name, market = found
+        ss.current = {"code": code, "name": name, "market": market}
+    if not ss.current:
+        st.info("관심종목을 고르거나 종목을 검색해 주세요.")
+        return None
+    return ss.current["code"], ss.current["name"], ss.current["market"]
+
+
 def show_summary(name, code, daily, ind, timeframe, source, peak_label, peak, peak_day, dd_now):
     """맨 위 요약: 가격 + 네 가지 체크 카드."""
     unit = BAR_UNIT[timeframe]
@@ -390,6 +509,10 @@ def show_summary(name, code, daily, ind, timeframe, source, peak_label, peak, pe
     pct = change / prev_close * 100
 
     st.subheader(f"{name} ({code})")
+    if code in st.session_state.watchlist.values():
+        st.button("☆ 관심종목에서 빼기", on_click=remove_current, key="watchlist_remove")
+    else:
+        st.button("⭐ 관심종목에 추가", on_click=add_current, key="watchlist_add", type="primary")
     st.metric(
         f"{daily.index[-1]:%Y-%m-%d} 기준",
         f"{close:,.0f}원",
@@ -449,6 +572,8 @@ def show_summary(name, code, daily, ind, timeframe, source, peak_label, peak, pe
 def main():
     st.set_page_config(page_title="내 매수 체크 차트", page_icon="📈", layout="centered")
     st.markdown("### 📈 내 매수 체크 차트")  # 폰에서 한 줄에 들어가는 크기
+    init_state()
+    sync_watchlist()
 
     target = pick_stock()
     if target is None:
@@ -511,6 +636,14 @@ def main():
         "데이터 출처에 따라 증권사 앱 시세(특히 NXT 시간외까지 합친 통합시세)와 값이 조금 다를 수 있고, "
         "장중에는 오늘 봉이 아직 완성되지 않은 상태예요."
     )
+
+    # 다른 관심종목 시세를 미리 받아 둬서, 버튼을 누르면 바로 바뀌게 해요
+    for other in st.session_state.watchlist.values():
+        if other != code:
+            try:
+                load_prices(other)
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
