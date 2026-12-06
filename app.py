@@ -63,6 +63,8 @@ from plotly.subplots import make_subplots
 # kind: kr = 국내주식(6자리 코드), kr_index = 국내지수(0001 코스피, 1001 코스닥, 2001 코스피200),
 #       us = 미국 주식·ETF(티커), yahoo = 야후 파이낸스 심볼(지수·환율·선물·금리, 지연 시세)
 HOLDINGS = "내 보유"  # 맨 앞 그룹: 내가 가진 종목(차트 화면의 💼 버튼으로 넣고 빼요)
+KR_ETF_GROUP, US_ETF_GROUP = "국내 ETF", "해외 ETF"  # 업종별 돈의 흐름을 보는 ETF 그룹(장 시간이 달라 나눠요)
+OLD_ETF_GROUP = "지수 ETF (실시간)"  # 예전 그룹 이름. 저장된 목록을 고칠 때 이 종목들은 '해외 ETF'로 옮겨요
 DEFAULT_GROUPS = [
     {"name": HOLDINGS, "items": []},
     {"name": "지수", "items": [
@@ -74,11 +76,37 @@ DEFAULT_GROUPS = [
         {"name": "다우", "kind": "yahoo", "sym": "^DJI"},
         {"name": "니케이225", "kind": "yahoo", "sym": "^N225"},
     ]},
-    {"name": "지수 ETF (실시간)", "items": [
+    {"name": KR_ETF_GROUP, "items": [  # 업종마다 거래가 많은 대표 ETF 하나씩
+        {"name": "반도체 · KODEX", "kind": "kr", "sym": "091160"},
+        {"name": "2차전지 · KODEX", "kind": "kr", "sym": "305720"},
+        {"name": "자동차 · KODEX", "kind": "kr", "sym": "091180"},
+        {"name": "조선 · SOL", "kind": "kr", "sym": "466920"},  # SOL 조선TOP3플러스
+        {"name": "방산 · PLUS", "kind": "kr", "sym": "449450"},  # PLUS K방산
+        {"name": "원전 · HANARO", "kind": "kr", "sym": "434730"},  # HANARO 원자력iSelect
+        {"name": "은행 · KODEX", "kind": "kr", "sym": "091170"},
+        {"name": "증권 · KODEX", "kind": "kr", "sym": "102970"},
+        {"name": "바이오 · KODEX", "kind": "kr", "sym": "244580"},
+        {"name": "인터넷 · TIGER", "kind": "kr", "sym": "157490"},  # TIGER 소프트웨어(네이버·카카오 비중이 커요)
+        {"name": "건설 · KODEX", "kind": "kr", "sym": "117700"},
+        {"name": "철강 · KODEX", "kind": "kr", "sym": "117680"},
+    ]},
+    {"name": US_ETF_GROUP, "items": [  # 미국 지수 ETF + 섹터 ETF(SPDR 11개 + 반도체 SMH)
         {"name": "SPY · S&P500", "kind": "us", "sym": "SPY"},
         {"name": "QQQ · 나스닥100", "kind": "us", "sym": "QQQ"},
         {"name": "DIA · 다우", "kind": "us", "sym": "DIA"},
         {"name": "EWY · 한국", "kind": "us", "sym": "EWY"},
+        {"name": "XLK · 기술", "kind": "us", "sym": "XLK"},
+        {"name": "SMH · 반도체", "kind": "us", "sym": "SMH"},
+        {"name": "XLC · 통신", "kind": "us", "sym": "XLC"},
+        {"name": "XLY · 경기소비", "kind": "us", "sym": "XLY"},
+        {"name": "XLF · 금융", "kind": "us", "sym": "XLF"},
+        {"name": "XLV · 헬스케어", "kind": "us", "sym": "XLV"},
+        {"name": "XLI · 산업재", "kind": "us", "sym": "XLI"},
+        {"name": "XLE · 에너지", "kind": "us", "sym": "XLE"},
+        {"name": "XLB · 소재", "kind": "us", "sym": "XLB"},
+        {"name": "XLP · 필수소비", "kind": "us", "sym": "XLP"},
+        {"name": "XLU · 유틸", "kind": "us", "sym": "XLU"},
+        {"name": "XLRE · 부동산", "kind": "us", "sym": "XLRE"},
     ]},
     {"name": "외환", "items": [
         {"name": "달러/원", "kind": "yahoo", "sym": "KRW=X"},
@@ -103,6 +131,11 @@ DEFAULT_GROUPS = [
         {"name": "미국채 10년", "kind": "yahoo", "sym": "^TNX"},
     ]},
 ]
+WATCHLIST_VERSION = 2  # 저장 형식 번호. 2 = '국내 ETF'·'해외 ETF' 그룹이 생긴 뒤
+KR_ETF_CODES = frozenset(it["sym"] for g in DEFAULT_GROUPS if g["name"] == KR_ETF_GROUP for it in g["items"])
+# 미국 ETF가 한국투자증권에서 조회되는 거래소 코드(미리 알려 두면 거래소를 찾느라 묻는 횟수가 줄어요)
+US_KNOWN_EXCHANGES = {"QQQ": "NAS", "SMH": "NAS", **{s: "AMS" for s in (
+    "SPY", "DIA", "EWY", "XLK", "XLC", "XLY", "XLF", "XLV", "XLI", "XLE", "XLB", "XLP", "XLU", "XLRE")}}
 KINDS = ("kr", "kr_index", "us", "yahoo")
 REALTIME_KINDS = ("kr", "kr_index", "us")  # 한국투자증권 키가 있으면 실시간
 KR_INDEX = {  # 국내지수 코드: (이름, FinanceDataReader 심볼, 야후 심볼)
@@ -740,8 +773,9 @@ class KisRateLimitError(RuntimeError):
 
 @st.cache_resource(show_spinner=False)
 def kis_limiter():
-    """한국투자증권 호출 간격을 지켜 주는 장치. 앱 전체가 같이 써서 초당 약 4건을 넘지 않게 해요."""
-    return {"lock": threading.Lock(), "next": 0.0, "gap": 0.25}
+    """한국투자증권 호출 간격을 지켜 주는 장치(앱 전체가 같이 써요). 초당 5건으로 시작해서
+    막힘 없이 잘 되면 조금씩 빨라지고(최대 초당 약 12건), 한도에 걸리면 바로 2배 느려져요."""
+    return {"lock": threading.Lock(), "next": 0.0, "gap": 0.2, "min_gap": 0.08, "max_gap": 1.0, "ok": 0, "slowed": 0.0}
 
 
 def _kis_wait(limiter):
@@ -755,11 +789,28 @@ def _kis_wait(limiter):
         time.sleep(wait)
 
 
+def _kis_ok(limiter):
+    """호출이 잘 될 때: 20번 연속 문제없으면 간격을 15% 줄여요(조금 빨라져요)."""
+    if not limiter or "min_gap" not in limiter:
+        return
+    with limiter["lock"]:
+        limiter["ok"] += 1
+        if limiter["ok"] >= 20:
+            limiter["ok"] = 0
+            limiter["gap"] = max(limiter["min_gap"], limiter["gap"] * 0.85)
+
+
 def _kis_cooldown(limiter, seconds):
-    """호출 한도에 걸리면 모두 잠깐 쉬게 해요(다른 호출들도 같이 늦춰요)."""
+    """호출 한도에 걸리면 모두 잠깐 쉬고(다른 호출들도 같이 늦춰요), 앞으로의 간격도 2배로 늘려요."""
     if limiter:
         with limiter["lock"]:
-            limiter["next"] = max(limiter["next"], time.monotonic() + seconds)
+            now = time.monotonic()
+            limiter["next"] = max(limiter["next"], now + seconds)
+            if "max_gap" in limiter:
+                if now - limiter["slowed"] > 1.0:  # 동시에 여러 번 걸려도 한 번만 늦춰요
+                    limiter["gap"] = min(limiter["max_gap"], limiter["gap"] * 2)
+                    limiter["slowed"] = now
+                limiter["ok"] = 0
     else:
         time.sleep(seconds)
 
@@ -784,6 +835,7 @@ def _kis_call(cfg, token, path, tr_id, params):
         except ValueError:
             body = {}
         if body.get("rt_cd") == "0":
+            _kis_ok(cfg.get("limiter"))
             return body
         msg_cd = body.get("msg_cd", "")
         if msg_cd == "EGW00201":  # 초당 호출 한도 초과
@@ -860,6 +912,34 @@ def _quote_kr(cfg, token, code):
     raise RuntimeError(str(error) if error else "현재가를 받지 못했어요")
 
 
+def _quote_kr_many(cfg, token, codes):
+    """국내 종목 여러 개의 현재가를 한 번에(30개씩) 받아요. 관심종목 멀티종목 시세조회(KRX 시세).
+    {코드: 시세}. 응답에 없는 코드는 빠져요."""
+    got = {}
+    for start in range(0, len(codes), 30):
+        chunk = list(codes[start:start + 30])
+        params = {}
+        for n, code in enumerate(chunk, 1):
+            params[f"FID_COND_MRKT_DIV_CODE_{n}"] = "J"
+            params[f"FID_INPUT_ISCD_{n}"] = code
+        body = _kis_call(cfg, token, "/uapi/domestic-stock/v1/quotations/intstock-multprice", "FHKST11300006", params)
+        rows = body.get("output") or []
+        for row in [rows] if isinstance(rows, dict) else rows:
+            code = str(row.get("inter_shrn_iscd") or "").strip()
+            if len(code) == 7 and code.startswith("A"):
+                code = code[1:]
+            price = _num(row, "inter2_prpr")
+            if code not in chunk or price <= 0:
+                continue
+            base = _num(row, "inter2_sdpr") or _num(row, "inter2_prdy_clpr")  # 기준가(보통 전일 종가)
+            sign = row.get("prdy_vrss_sign")
+            change = price - base if base > 0 else _signed(_num(row, "inter2_prdy_vrss"), sign)
+            pct = change / base * 100 if base > 0 else _signed(_num(row, "prdy_ctrt"), sign)
+            got[code] = {"price": price, "base": base, "change": change, "pct": pct,
+                         "volume": _num(row, "acml_vol"), "market": "J"}
+    return got
+
+
 def _quote_index(cfg, token, code):
     """국내지수 현재값(코스피 0001, 코스닥 1001, 코스피200 2001)."""
     body = _kis_call(
@@ -880,16 +960,38 @@ US_EXCHANGES = ("NAS", "NYS", "AMS")  # 나스닥, 뉴욕, 아멕스
 US_DAYTIME = {"NAS": "BAQ", "NYS": "BAY", "AMS": "BAA"}  # 미국 주간거래(한국 낮 시간) 시세 코드
 
 
-def us_daytime_session():
+def us_daytime_session(now=None):
     """미국 주식 주간거래 시간(한국 시간 평일 10:00~18:00)인지."""
-    now = datetime.now(KST)
+    now = now or datetime.now(KST)
     return now.weekday() < 5 and 10 <= now.hour < 18
+
+
+def us_regular_session(now=None):
+    """미국 정규장 시간인지(한국 시간 23:30~06:00, 서머타임이면 22:30~05:00). 넉넉하게 22:00~06:30으로 봐요."""
+    now = now or datetime.now(KST)
+    minutes = now.hour * 60 + now.minute
+    if minutes >= 22 * 60:
+        return now.weekday() < 5  # 월~금 밤
+    if minutes < 6 * 60 + 30:
+        return 1 <= now.weekday() <= 5  # 화~토 새벽
+    return False
+
+
+def quote_bucket(market, now=None):
+    """관심종목 시세를 새로 받을 주기. 장이 열려 있으면 5초, 미국 주간거래 때는 5분, 닫혀 있으면 10분마다
+    바뀌는 번호를 돌려줘요. 번호가 같은 동안에는 받아 둔 시세를 다시 써서, 쉬는 시장 때문에 느려지지 않아요."""
+    now = now or datetime.now(KST)
+    if market == "kr":
+        seconds = 5 if market_hours(now) else 600
+    else:
+        seconds = 5 if us_regular_session(now) else 300 if us_daytime_session(now) else 600
+    return seconds, int(now.timestamp() // seconds)
 
 
 @st.cache_resource(show_spinner=False)
 def us_exchange_cache():
     """미국 종목이 어느 거래소 코드로 조회되는지 기억해 둬요(한 번 찾으면 다시 안 찾아요)."""
-    return {}
+    return dict(US_KNOWN_EXCHANGES)
 
 
 def _quote_us(cfg, token, sym, known):
@@ -935,14 +1037,16 @@ def _quote_any(cfg, token, kind, sym, known):
     raise RuntimeError(f"실시간 시세를 지원하지 않는 종류예요: {kind}")
 
 
-@st.cache_data(ttl=5, show_spinner=False)
-def kis_quotes(specs):
-    """(종류, 심볼) 여러 개의 실시간 시세를 3개씩 동시에 받아요. {"종류:심볼": 시세 또는 {"error": ...}}"""
+@st.cache_data(ttl=600, max_entries=64, show_spinner=False)
+def kis_quotes(specs, bucket=None):
+    """(종류, 심볼) 여러 개의 실시간 시세. {"종류:심볼": 시세 또는 {"error": ...}}
+    국내 ETF는 한 번에 30개씩 받고, 나머지는 3개씩 동시에 받아요. bucket이 같으면 받아 둔 걸 다시 써요(quote_bucket)."""
     cfg = kis_config()
     if cfg is None:
         return {f"{k}:{s}": {"error": "한국투자증권 키가 설정되어 있지 않아요"} for k, s in specs}
     cfg = {**cfg, "limiter": kis_limiter()}
     known = us_exchange_cache()
+    batch = [s for k, s in specs if k == "kr" and s in KR_ETF_CODES]
     results = {}
     for _ in range(2):
         try:
@@ -950,8 +1054,18 @@ def kis_quotes(specs):
         except Exception as e:
             return {f"{k}:{s}": {"error": str(e)} for k, s in specs}
         results, token_bad = {}, False
+        if batch:
+            try:
+                results.update({f"kr:{c}": q for c, q in _quote_kr_many(cfg, token, batch).items()})
+            except KisTokenError:
+                token_bad = True
+            except KisRateLimitError as e:
+                results.update({f"kr:{c}": {"error": str(e)} for c in batch})
+            except Exception:
+                pass  # 한꺼번에 받기가 안 되면 아래에서 하나씩 받아요
+        todo = [] if token_bad else [(k, s) for k, s in specs if f"{k}:{s}" not in results]
         with ThreadPoolExecutor(max_workers=3) as pool:
-            futures = {(k, s): pool.submit(_quote_any, cfg, token, k, s, known) for k, s in specs}
+            futures = {(k, s): pool.submit(_quote_any, cfg, token, k, s, known) for k, s in todo}
             for (k, s), fut in futures.items():
                 try:
                     results[f"{k}:{s}"] = fut.result()
@@ -1143,9 +1257,9 @@ def to_minutes(df, minutes=15):
     return df.resample(f"{minutes}min", label="left", closed="left").agg(agg).dropna(subset=["Close"])
 
 
-def market_hours():
+def market_hours(now=None):
     """평일 08:00~20:00(KRX + NXT 거래 시간)인지."""
-    now = datetime.now(KST)
+    now = now or datetime.now(KST)
     return now.weekday() < 5 and 8 <= now.hour < 20
 
 
@@ -1328,6 +1442,28 @@ def default_groups():
     return json.loads(json.dumps(DEFAULT_GROUPS))  # 기본 목록을 건드리지 않게 복사해서 써요
 
 
+def upgrade_groups(groups):
+    """예전에 저장한 목록(버전 1)에 '국내 ETF'·'해외 ETF' 그룹을 넣어요. 예전 '지수 ETF (실시간)' 그룹 자리에 두고,
+    그 그룹 종목은 '해외 ETF' 맨 앞으로 옮겨요. 이미 다른 그룹에 있는 종목은 또 넣지 않아요(한 종목은 한 곳에만)."""
+    defaults = {g["name"]: g["items"] for g in default_groups()}
+    old_at = next((i for i, g in enumerate(groups) if g["name"] == OLD_ETF_GROUP), None)
+    old_items = groups[old_at]["items"] if old_at is not None else []
+    out = [dict(g, items=list(g["items"])) for g in groups if g["name"] != OLD_ETF_GROUP]
+    have = {item_key(it) for g in out for it in g["items"]}
+    pos = old_at if old_at is not None else next((i + 1 for i, g in enumerate(out) if g["name"] == "지수"), 0)
+    added = []
+    for name, first in ((KR_ETF_GROUP, []), (US_ETF_GROUP, old_items)):
+        group = next((g for g in out if g["name"] == name), None)
+        if group is None:
+            group = {"name": name, "items": []}
+            added.append(group)
+        for it in list(first) + defaults[name]:
+            if item_key(it) not in have:
+                group["items"].append(dict(it))
+                have.add(item_key(it))
+    return out[:pos] + added + out[pos:]
+
+
 def with_holdings_first(groups):
     """'내 보유' 그룹이 늘 맨 앞에 오게 해요. 예전에 저장한 목록처럼 없으면 빈 그룹으로 만들어요."""
     holdings = next((g for g in groups if g["name"] == HOLDINGS), {"name": HOLDINGS, "items": []})
@@ -1358,8 +1494,12 @@ def find_item(groups, key):
 
 
 def first_stock(groups):
+    """처음 보여 줄 종목: 내 보유의 국내 종목 → 다른 그룹의 국내 주식(업종 ETF 말고) → 아무 국내 종목 순서."""
     items = all_items(groups)
-    return next((it for it in items if it["kind"] == "kr"), items[0] if items else None)
+    held = [it for g in groups if g["name"] == HOLDINGS for it in g["items"] if it["kind"] == "kr"]
+    kr = [it for it in items if it["kind"] == "kr"]
+    stocks = [it for it in kr if it["sym"] not in KR_ETF_CODES]
+    return (held or stocks or kr or items or [None])[0]
 
 
 def default_group_name(item, names):
@@ -1414,6 +1554,13 @@ def sync_watchlist():
         groups = migrate_v1(raw["v1"])
     else:
         groups = clean_groups(raw.get("groups") if isinstance(raw, dict) else None)
+        try:
+            version = int(raw.get("v") or 1)
+        except (TypeError, ValueError, AttributeError):
+            version = 1
+        if groups is not None and version < WATCHLIST_VERSION:
+            groups = upgrade_groups(groups)  # 새로 생긴 ETF 그룹을 넣어요
+            migrated = True
     if groups is None:
         return
     groups = with_holdings_first(groups)
@@ -1428,7 +1575,7 @@ def sync_watchlist():
 
 def save_watchlist():
     ss = st.session_state
-    ss.watchlist_save = json.dumps({"groups": ss.groups}, ensure_ascii=False)
+    ss.watchlist_save = json.dumps({"groups": ss.groups, "v": WATCHLIST_VERSION}, ensure_ascii=False)
     ss.watchlist_seen = ss.watchlist_save
     ss.watchlist_restored = True
 
@@ -1561,11 +1708,14 @@ def watchlist_quotes(items, live):
     (시세, 못 받은 종목의 이유, 실시간 대신 지연 시세로 채운 종목의 이유)"""
     quotes, errors, realtime_errors = {}, {}, {}
     realtime = sorted({(it["kind"], it["sym"]) for it in items if live and it["kind"] in REALTIME_KINDS})
-    if realtime:
+    for market in ("kr", "us"):  # 국내·미국은 장 시간이 달라서 따로 받아요(쉬는 시장은 가끔만 새로)
+        specs = tuple(spec for spec in realtime if (spec[0] == "us") == (market == "us"))
+        if not specs:
+            continue
         try:
-            got = kis_quotes(tuple(realtime))
+            got = kis_quotes(specs, quote_bucket(market))
         except Exception as e:
-            got = {f"{k}:{s}": {"error": str(e)} for k, s in realtime}
+            got = {f"{k}:{s}": {"error": str(e)} for k, s in specs}
         for key, q in got.items():
             if "error" in q:
                 errors[key] = realtime_errors[key] = q["error"]
