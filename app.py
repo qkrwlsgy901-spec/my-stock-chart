@@ -1277,11 +1277,17 @@ export default function(component) {
     const { data, setStateValue } = component;
     const KEY = 'my-buy-check-watchlist-v2';
     const OLD_KEY = 'my-buy-check-watchlist-v1';
+    const LAST_KEY = 'my-buy-check-last-v1';
     let stored = null;
+    let last = null;
     try {
         if (data && typeof data.save === 'string') {
             window.localStorage.setItem(KEY, data.save);
         }
+        if (data && typeof data.last === 'string') {
+            window.localStorage.setItem(LAST_KEY, data.last);
+        }
+        last = window.localStorage.getItem(LAST_KEY);
         stored = window.localStorage.getItem(KEY);
         if (stored === null) {
             const old = window.localStorage.getItem(OLD_KEY);
@@ -1294,6 +1300,10 @@ export default function(component) {
     }
     if (stored !== null && stored !== (data ? data.seen : null)) {
         setStateValue('stored', stored);
+    }
+    const lastOut = last === null ? '' : last;
+    if (lastOut !== (data ? data.last_seen : null)) {
+        setStateValue('last', lastOut);
     }
 }
 """
@@ -1532,15 +1542,66 @@ def init_state():
         ss.view = VIEWS[0]
 
 
+def screen_snapshot(state):
+    """다시 열었을 때 돌아올 화면: 화면(관심종목·차트), 보던 종목, 봉 단위, 차트 기간. JSON 글자로 돌려줘요."""
+    current = clean_item(state.get("current"))
+    periods = {k: v for k, v in state.items() if isinstance(k, str) and k.startswith("period_") and isinstance(v, str)}
+    snap = {
+        "view": state.get("view_next") or state.get("view") or VIEWS[0],
+        "current": current,
+        "timeframe": state.get("timeframe") or "일봉",
+        "periods": periods,
+    }
+    return json.dumps(snap, ensure_ascii=False, sort_keys=True)
+
+
+def snapshot_updates(text):
+    """저장해 둔 마지막 화면(JSON 글자)을 앱 상태로 되돌릴 값들로 바꿔요. 이상한 값은 버려요."""
+    try:
+        snap = json.loads(text) if text else None
+    except Exception:
+        snap = None
+    if not isinstance(snap, dict):
+        return {}
+    updates = {}
+    current = clean_item(snap.get("current"))
+    if current:
+        updates["current"] = current
+    if snap.get("view") in VIEWS:
+        updates["view"] = snap["view"]
+    if snap.get("timeframe") in LIVE_TIMEFRAMES:
+        updates["timeframe"] = snap["timeframe"]
+    for key, value in (snap.get("periods") or {}).items():
+        choices = MINUTE_PERIODS if key == "period_15분봉" else PERIODS
+        if key in {f"period_{tf}" for tf in LIVE_TIMEFRAMES} and value in choices:
+            updates[key] = value
+    return updates
+
+
 def sync_watchlist():
-    """브라우저에 저장된 관심종목을 불러오고, 바뀐 목록은 다시 저장해요."""
+    """브라우저에 저장된 관심종목과 마지막 화면을 불러오고, 바뀐 것은 다시 저장해요."""
     ss = st.session_state
+    last_out = None
+    if ss.get("last_restored"):  # 되살리기가 끝난 뒤부터만 저장해요(저장된 화면을 덮어쓰지 않게)
+        now = screen_snapshot(ss)
+        if now != ss.get("last_seen"):
+            last_out = ss.last_seen = now
     result = watchlist_store(
         key="watchlist_store",
-        data={"save": ss.pop("watchlist_save", None), "seen": ss.get("watchlist_seen")},
+        data={"save": ss.pop("watchlist_save", None), "seen": ss.get("watchlist_seen"),
+              "last": last_out, "last_seen": ss.get("last_seen")},
         on_stored_change=lambda: None,
+        on_last_change=lambda: None,
     )
     stored = getattr(result, "stored", None)
+    last = getattr(result, "last", None)
+    if last is not None and not ss.get("last_restored"):
+        ss.last_restored = True
+        ss.last_seen = last
+        if not ss.get("user_moved"):  # 이번에 연 뒤 벌써 다른 종목을 눌렀으면 그대로 둬요
+            for key, value in snapshot_updates(last).items():
+                ss[key] = value
+            ss.screen_restored = "current" in snapshot_updates(last)
     if not stored or stored == ss.get("watchlist_applied"):
         return
     ss.watchlist_applied = stored
@@ -1569,7 +1630,7 @@ def sync_watchlist():
     ss.groups = groups
     if migrated:
         save_watchlist()  # 새 형식으로 다시 저장해 둬요
-    if first_time and not ss.get("user_moved"):
+    if first_time and not ss.get("user_moved") and not ss.get("screen_restored"):
         ss.current = first_stock(groups)
 
 
