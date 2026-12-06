@@ -1,0 +1,74 @@
+name: 앱 깨우기
+
+# Streamlit 무료 서버는 12시간 동안 아무도 안 들어오면 앱을 재워요.
+# 그래서 3시간마다 브라우저로 앱을 한 번 열어요(잠들어 있으면 깨우기 버튼도 눌러요).
+# Actions 탭 → '앱 깨우기' → 'Run workflow'로 지금 바로 돌려 볼 수도 있어요.
+on:
+  schedule:
+    - cron: "23 */3 * * *"  # 3시간마다 23분(UTC 기준, GitHub 사정으로 조금 늦어질 수 있어요)
+  workflow_dispatch:
+
+permissions:
+  actions: write  # 저장소에 60일 동안 커밋이 없어도 이 일정이 꺼지지 않게 스스로 다시 켜요
+  contents: read
+
+concurrency:
+  group: keep-awake
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 일정이 꺼지지 않게 다시 켜기
+        continue-on-error: true
+        run: gh workflow enable keep-awake.yml --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: 브라우저 준비
+        run: |
+          pip install --quiet playwright
+          python -m playwright install --with-deps chromium
+      - name: 앱 열기
+        env:
+          APP_URL: https://my-buy-check-chart.streamlit.app
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          import time
+
+          from playwright.sync_api import sync_playwright
+
+          url = os.environ["APP_URL"]
+          title = os.environ.get("APP_TITLE", "내 매수 체크 차트")
+          with sync_playwright() as p:
+              browser = p.chromium.launch(executable_path=os.environ.get("CHROME") or None)
+              page = browser.new_page(viewport={"width": 1200, "height": 900})
+              page.goto(url, wait_until="domcontentloaded", timeout=120000)
+              deadline = time.time() + float(os.environ.get("WAIT_SECONDS", "360"))
+              woke = False
+              while time.time() < deadline:
+                  button = page.get_by_role("button", name="Yes, get this app back up!")
+                  if not woke and button.count() and button.first.is_visible():
+                      button.first.click()
+                      woke = True
+                      print("잠들어 있던 앱을 깨웠어요")
+                  for frame in page.frames:
+                      try:
+                          found = frame.get_by_text(title).count() > 0
+                      except Exception:
+                          found = False
+                      if found:
+                          print("앱이 열렸어요")
+                          time.sleep(30)
+                          browser.close()
+                          sys.exit(0)
+                  time.sleep(3)
+              print("앱이 열리지 않았어요:", page.inner_text("body")[:500])
+              browser.close()
+              sys.exit(1)
+          PY
