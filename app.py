@@ -62,7 +62,9 @@ from plotly.subplots import make_subplots
 # 관심종목 기본 목록(그룹별). 관심종목을 저장한 적 없는 기기에서 처음 보이는 목록이에요.
 # kind: kr = 국내주식(6자리 코드), kr_index = 국내지수(0001 코스피, 1001 코스닥, 2001 코스피200),
 #       us = 미국 주식·ETF(티커), yahoo = 야후 파이낸스 심볼(지수·환율·선물·금리, 지연 시세)
+HOLDINGS = "내 보유"  # 맨 앞 그룹: 내가 가진 종목(차트 화면의 💼 버튼으로 넣고 빼요)
 DEFAULT_GROUPS = [
+    {"name": HOLDINGS, "items": []},
     {"name": "지수", "items": [
         {"name": "코스피", "kind": "kr_index", "sym": "0001"},
         {"name": "코스닥", "kind": "kr_index", "sym": "1001"},
@@ -1214,6 +1216,7 @@ TABLE_CSS = """
 .grp { padding: 12px 4px 6px; font-size: 12px; font-weight: 600; opacity: 0.75; cursor: pointer; user-select: none; }
 .arw { display: inline-block; width: 14px; }
 .cnt { margin-left: 6px; font-weight: 400; opacity: 0.6; }
+.empty { padding: 4px 4px 12px 18px; font-size: 12px; opacity: 0.55; border-bottom: 1px solid rgba(128, 128, 128, 0.14); }
 """
 TABLE_JS = """
 export default function(component) {
@@ -1247,6 +1250,9 @@ export default function(component) {
                 + esc(g.name) + '<span class="cnt">' + g.rows.length + '</span></div>');
             if (closed) {
                 return;
+            }
+            if (!g.rows.length && g.hint) {
+                parts.push('<div class="empty">' + esc(g.hint) + '</div>');
             }
             g.rows.forEach(function (r) {
                 const tone = r.dir > 0 ? 'up' : (r.dir < 0 ? 'dn' : 'fl');
@@ -1320,6 +1326,12 @@ def clean_groups(raw):
 
 def default_groups():
     return json.loads(json.dumps(DEFAULT_GROUPS))  # 기본 목록을 건드리지 않게 복사해서 써요
+
+
+def with_holdings_first(groups):
+    """'내 보유' 그룹이 늘 맨 앞에 오게 해요. 예전에 저장한 목록처럼 없으면 빈 그룹으로 만들어요."""
+    holdings = next((g for g in groups if g["name"] == HOLDINGS), {"name": HOLDINGS, "items": []})
+    return [holdings] + [g for g in groups if g["name"] != HOLDINGS]
 
 
 def migrate_v1(pairs):
@@ -1404,6 +1416,7 @@ def sync_watchlist():
         groups = clean_groups(raw.get("groups") if isinstance(raw, dict) else None)
     if groups is None:
         return
+    groups = with_holdings_first(groups)
     first_time = not ss.get("watchlist_restored")
     ss.watchlist_restored = True
     ss.groups = groups
@@ -1447,6 +1460,42 @@ def remove_item(key):
     ss.user_moved = True
     ss.groups = [dict(g, items=[it for it in g["items"] if item_key(it) != key]) for g in ss.groups]
     save_watchlist()
+
+
+def in_holdings(groups, key):
+    return any(g["name"] == HOLDINGS and any(item_key(it) == key for it in g["items"]) for g in groups)
+
+
+def add_holding(item):
+    """지금 종목을 '내 보유'로 옮겨요. 다른 그룹에 있었으면 거기서는 빠져요(한 종목은 한 곳에만)."""
+    ss = st.session_state
+    ss.user_moved = True
+    key = item_key(item)
+    entry = dict(find_item(ss.groups, key) or {"name": item["name"], "kind": item["kind"], "sym": item["sym"]})
+    groups = [dict(g, items=[it for it in g["items"] if item_key(it) != key]) for g in with_holdings_first(ss.groups)]
+    groups[0]["items"].append(entry)
+    ss.groups = groups
+    save_watchlist()
+    st.toast(f"내 보유에 넣었어요 · {item['name']}", icon="💼")
+
+
+def remove_holding(item):
+    """'내 보유'에서 빼서 원래 그룹(국내주식·해외주식 등)으로 돌려놔요. 관심종목에서는 안 빠져요."""
+    ss = st.session_state
+    ss.user_moved = True
+    key = item_key(item)
+    groups = [dict(g, items=list(g["items"])) for g in with_holdings_first(ss.groups)]
+    entry = next((it for it in groups[0]["items"] if item_key(it) == key), None)
+    if entry is None:
+        return
+    groups[0]["items"] = [it for it in groups[0]["items"] if item_key(it) != key]
+    others = [g["name"] for g in groups[1:]]
+    if others:
+        target = default_group_name(entry, others)
+        next(g for g in groups if g["name"] == target)["items"].append(entry)
+    ss.groups = groups
+    save_watchlist()
+    st.toast(f"내 보유에서 뺐어요 · {item['name']}", icon="💼")
 
 
 US_TICKER = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")  # NVDA, BRK.B
@@ -1575,7 +1624,8 @@ def table_data(groups, quotes, current):
                     delayed=bool(q.get("delayed")),
                 )
             rows.append(row)
-        out.append({"name": g["name"], "rows": rows})
+        hint = "종목 차트에서 💼 내 보유에 추가를 누르면 여기에 모여요" if g["name"] == HOLDINGS else "비어 있어요"
+        out.append({"name": g["name"], "rows": rows, "hint": hint})
     return {"groups": out, "current": current}
 
 
@@ -1807,16 +1857,24 @@ def title_of(item):
 
 
 def star_buttons(item):
-    """관심종목에 있으면 '빼기', 없으면 그룹을 골라 '추가'."""
+    """종목 이름 아래 버튼 줄: 💼 내 보유에 추가·빼기 + 관심종목에 있으면 ☆ 빼기, 없으면 ⭐ 그룹 골라 추가."""
     ss = st.session_state
     key = item_key(item)
-    if find_item(ss.groups, key):
-        st.button("☆ 관심종목에서 빼기", on_click=remove_item, args=(key,), key="watchlist_remove")
-        return
-    names = [g["name"] for g in ss.groups] or ["관심종목"]
-    with st.popover("⭐ 관심종목에 추가", type="primary"):
-        st.selectbox("넣을 그룹", names, index=names.index(default_group_name(item, names)), key="add_group")
-        st.button("추가", on_click=add_item, args=(item,), key="watchlist_add", type="primary")
+    with st.container(horizontal=True, gap="small"):
+        if in_holdings(ss.groups, key):
+            st.button("💼 내 보유에서 빼기", on_click=remove_holding, args=(item,), key="holding_remove",
+                      help="팔았을 때 눌러요. 관심종목의 원래 그룹(국내주식·해외주식 등)으로 돌아가요.")
+        else:
+            st.button("💼 내 보유에 추가", on_click=add_holding, args=(item,), key="holding_add", type="primary",
+                      help="관심종목 맨 위 '내 보유' 그룹에 넣어요.")
+        if find_item(ss.groups, key):
+            st.button("☆ 관심종목에서 빼기", on_click=remove_item, args=(key,), key="watchlist_remove")
+            return
+        names = [g["name"] for g in ss.groups] or ["관심종목"]
+        others = [n for n in names if n != HOLDINGS] or names  # 기본으로 고를 그룹은 '내 보유' 말고
+        with st.popover("⭐ 관심종목에 추가"):
+            st.selectbox("넣을 그룹", names, index=names.index(default_group_name(item, others)), key="add_group")
+            st.button("추가", on_click=add_item, args=(item,), key="watchlist_add", type="primary")
 
 
 def chart_view(live):
