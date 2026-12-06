@@ -48,6 +48,10 @@ LOADING_CSS = """
 @keyframes mbc-spin {
   to { transform: rotate(360deg); }
 }
+/* 차트 화면에서 지금 화면을 저장하는 보이지 않는 칸이 자리를 차지하지 않게 해요 */
+.st-key-screen_saver {
+  display: none !important;
+}
 </style>
 """
 if __name__ == "__main__":
@@ -1309,6 +1313,22 @@ export default function(component) {
 """
 watchlist_store = st.components.v2.component("watchlist_store", js=STORE_JS)
 
+# 봉 단위·차트 기간은 차트 부분만 다시 그려서 위의 저장 칸까지 돌지 않아요.
+# 그래서 차트 안에 마지막 화면만 저장하는 작은 칸을 하나 더 둬요(앱으로 보내는 값은 없어요).
+SCREEN_JS = """
+export default function(component) {
+    const { data } = component;
+    try {
+        if (data && typeof data.last === 'string') {
+            window.localStorage.setItem('my-buy-check-last-v1', data.last);
+        }
+    } catch (e) {
+        return;
+    }
+}
+"""
+screen_saver = st.components.v2.component("screen_saver", js=SCREEN_JS)
+
 # 관심종목 표(트레이딩뷰 왓치리스트 모양). 줄을 누르면 그 종목 키를 'pick'으로 보내요.
 # 그룹 이름을 누르면 접히고, 접힌 상태는 이 기기에 기억해요.
 TABLE_CSS = """
@@ -1632,6 +1652,17 @@ def sync_watchlist():
         save_watchlist()  # 새 형식으로 다시 저장해 둬요
     if first_time and not ss.get("user_moved") and not ss.get("screen_restored"):
         ss.current = first_stock(groups)
+
+
+def remember_screen():
+    """차트 부분만 다시 그려질 때(봉 단위·기간을 바꿀 때)도 지금 화면을 브라우저에 저장해요."""
+    ss = st.session_state
+    if not ss.get("last_restored"):  # 저장된 화면을 아직 못 읽었으면 덮어쓰지 않아요
+        return
+    now = screen_snapshot(ss)
+    if now != ss.get("last_seen"):
+        ss.last_seen = now
+    screen_saver(key="screen_saver", data={"last": now})
 
 
 def save_watchlist():
@@ -2048,6 +2079,7 @@ def show_body(item, daily, source, live, peak_label, params, interactive, cloud=
         view = ind[ind.index > since]
     if len(view) < 2:
         view = ind.tail(2)
+    remember_screen()  # 방금 고른 봉 단위·기간도 다시 열 때 그대로 나오게
 
     decimals = price_decimals(item, float(view["Close"].iloc[-1]))
     fig = build_figure(view, timeframe, params, interactive, decimals=decimals, cloud=cloud)
