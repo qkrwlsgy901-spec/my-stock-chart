@@ -150,7 +150,7 @@ KR_INDEX = {  # 국내지수 코드: (이름, FinanceDataReader 심볼, 야후 �
 }
 RATE_SYMBOLS = ("^TNX", "^FVX", "^TYX", "^IRX")  # 미국 국채금리(%)
 VIEWS = ["📋 관심종목", "📈 차트"]
-TABLE_REFRESH_SECONDS = 15  # 관심종목 표 자동 새로고침 간격(초)
+TABLE_REFRESH_SECONDS = 5  # 관심종목 표 자동 새로고침 간격(초). 시세는 뒤에서 받아 두니 표는 기다리지 않아요
 
 # 지표 기본값 (증권사 MTS 기본값과 같아요)
 MACD_FAST, MACD_SLOW, MACD_SIGNAL = 12, 26, 9
@@ -791,9 +791,10 @@ class KisRateLimitError(RuntimeError):
 
 @st.cache_resource(show_spinner=False)
 def kis_limiter():
-    """한국투자증권 호출 간격을 지켜 주는 장치(앱 전체가 같이 써요). 한도(실전 초당 20건)보다 넉넉히 낮은
-    초당 약 12건으로 시작해서, 막힘 없이 잘 되면 조금씩 빨라지고(최대 초당 약 16건), 한도에 걸리면 바로 2배 느려져요."""
-    return {"lock": threading.Lock(), "next": 0.0, "gap": 0.08, "min_gap": 0.06, "max_gap": 1.0, "ok": 0, "slowed": 0.0}
+    """한국투자증권 호출 간격을 지켜 주는 장치(앱 전체가 같이 써요). 공지 한도는 초당 20건이지만 실제로는
+    초당 4~5건 근처에서도 한도에 걸려서, 초당 4건으로 시작해 막힘이 없으면 초당 5건까지만 빨라지고
+    한도에 걸리면 바로 2배 느려져요. 표는 기다리지 않고 받아 둔 시세를 먼저 보여 줘요(quote_board)."""
+    return {"lock": threading.Lock(), "next": 0.0, "gap": 0.25, "min_gap": 0.2, "max_gap": 1.0, "ok": 0, "slowed": 0.0}
 
 
 @st.cache_resource(show_spinner=False)
@@ -806,11 +807,21 @@ def kis_http():
     return session
 
 
-def _kis_wait(limiter):
+def _kis_wait(limiter, background=False):
+    """차례가 올 때까지 기다려요. 뒤에서 하는 일(표 시세 새로 받기)은 앞에서 기다리는 호출(차트 등)이
+    있으면 잠깐 비켜 줘요. 그래야 표 시세를 받는 중에 종목을 눌러도 차트가 늦지 않아요."""
     if not limiter:
         return
+    if background:
+        for _ in range(100):  # 최대 5초까지만 비켜 줘요
+            with limiter["lock"]:
+                if time.monotonic() >= limiter.get("fg_until", 0.0):
+                    break
+            time.sleep(0.05)
     with limiter["lock"]:
         now = time.monotonic()
+        if not background:
+            limiter["fg_until"] = now + 1.5
         wait = limiter["next"] - now
         limiter["next"] = max(now, limiter["next"]) + limiter["gap"]
     if wait > 0:
@@ -818,24 +829,18 @@ def _kis_wait(limiter):
 
 
 def _kis_ok(limiter):
-    """호출이 잘 될 때: 20번 연속 문제없으면 간격을 15% 줄여요(조금 빨라져요).
-    한도에 걸렸던 빠르기(floor)보다 빨라지지는 않고, 그 기준도 아주 천천히(200번마다 5%) 풀어 줘요."""
+    """호출이 잘 될 때: 20번 연속 문제없으면 간격을 15% 줄여요(조금 빨라져요)."""
     if not limiter or "min_gap" not in limiter:
         return
     with limiter["lock"]:
         limiter["ok"] += 1
-        limiter["ok_total"] = limiter.get("ok_total", 0) + 1
-        if limiter.get("floor") and limiter["ok_total"] % 200 == 0:
-            limiter["floor"] *= 0.95
         if limiter["ok"] >= 20:
             limiter["ok"] = 0
-            floor = max(limiter["min_gap"], limiter.get("floor") or 0.0)
-            limiter["gap"] = max(floor, min(limiter["gap"], limiter["gap"] * 0.85))
+            limiter["gap"] = max(limiter["min_gap"], limiter["gap"] * 0.85)
 
 
 def _kis_cooldown(limiter, seconds):
-    """호출 한도에 걸리면 모두 잠깐 쉬고(다른 호출들도 같이 늦춰요), 앞으로의 간격도 2배로 늘려요.
-    걸렸던 빠르기는 기억해 두고, 다시 빨라질 때 그보다 조금 느린 데서 멈춰요(계속 걸리지 않게)."""
+    """호출 한도에 걸리면 모두 잠깐 쉬고(다른 호출들도 같이 늦춰요), 앞으로의 간격도 2배로 늘려요."""
     if limiter:
         with limiter["lock"]:
             now = time.monotonic()
@@ -843,7 +848,6 @@ def _kis_cooldown(limiter, seconds):
             limiter["limited"] = limiter.get("limited", 0) + 1
             if "max_gap" in limiter:
                 if now - limiter["slowed"] > 1.0:  # 동시에 여러 번 걸려도 한 번만 늦춰요
-                    limiter["floor"] = min(limiter["max_gap"], max(limiter.get("floor") or 0.0, limiter["gap"] * 1.2))
                     limiter["gap"] = min(limiter["max_gap"], limiter["gap"] * 2)
                     limiter["slowed"] = now
                 limiter["ok"] = 0
@@ -879,7 +883,7 @@ def _kis_call(cfg, token, path, tr_id, params):
     http = cfg.get("http") or requests  # 열어 둔 연결(kis_http)이 있으면 그걸로
     limiter = cfg.get("limiter")
     for attempt in range(3):
-        _kis_wait(limiter)
+        _kis_wait(limiter, cfg.get("background", False))
         started = time.monotonic()
         try:
             res = http.get(KIS_URL[cfg["env"]] + path, headers=headers, params=params, timeout=10)
@@ -1037,13 +1041,13 @@ def us_regular_session(now=None):
 
 
 def quote_bucket(market, now=None):
-    """관심종목 시세를 새로 받을 주기. 장이 열려 있으면 5초, 미국 주간거래 때는 5분, 닫혀 있으면 10분마다
-    바뀌는 번호를 돌려줘요. 번호가 같은 동안에는 받아 둔 시세를 다시 써서, 쉬는 시장 때문에 느려지지 않아요."""
+    """관심종목 시세를 새로 받을 주기. 국내장은 5초, 미국 정규장은 10초(종목이 많아 한도 안에서 돌게),
+    미국 주간거래 때는 5분, 닫혀 있으면 10분마다 바뀌는 번호를 돌려줘요. 번호가 같은 동안에는 받아 둔 시세를 다시 써요."""
     now = now or datetime.now(KST)
     if market == "kr":
         seconds = 5 if market_hours(now) else 600
     else:
-        seconds = 5 if us_regular_session(now) else 300 if us_daytime_session(now) else 600
+        seconds = 10 if us_regular_session(now) else 300 if us_daytime_session(now) else 600
     return seconds, int(now.timestamp() // seconds)
 
 
@@ -1097,14 +1101,14 @@ def _quote_any(cfg, token, kind, sym, known):
 
 
 @st.cache_data(ttl=600, max_entries=64, show_spinner=False)
-def kis_quotes(specs, bucket=None):
+def kis_quotes(specs, bucket=None, background=False):
     """(종류, 심볼) 여러 개의 실시간 시세. {"종류:심볼": 시세 또는 {"error": ...}}
-    국내 ETF는 한 번에 30개씩 받고, 나머지는 6개씩 동시에 받아요(빠르기는 kis_limiter가 지켜요).
-    bucket이 같으면 받아 둔 걸 다시 써요(quote_bucket)."""
+    국내 ETF는 한 번에 30개씩 받고, 나머지는 2개씩 동시에 받아요(빠르기는 kis_limiter가 지켜요).
+    bucket이 같으면 받아 둔 걸 다시 써요(quote_bucket). background: 뒤에서 받는 중이라 다른 호출에 비켜 줘요."""
     cfg = kis_config()
     if cfg is None:
         return {f"{k}:{s}": {"error": "한국투자증권 키가 설정되어 있지 않아요"} for k, s in specs}
-    cfg = {**cfg, "limiter": kis_limiter(), "http": kis_http()}
+    cfg = {**cfg, "limiter": kis_limiter(), "http": kis_http(), "background": background}
     known = us_exchange_cache()
     batch = [s for k, s in specs if k == "kr" and s in KR_ETF_CODES]
     results = {}
@@ -1124,7 +1128,7 @@ def kis_quotes(specs, bucket=None):
             except Exception:
                 pass  # 한꺼번에 받기가 안 되면 아래에서 하나씩 받아요
         todo = [] if token_bad else [(k, s) for k, s in specs if f"{k}:{s}" not in results]
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             futures = {(k, s): pool.submit(_quote_any, cfg, token, k, s, known) for k, s in todo}
             for (k, s), fut in futures.items():
                 try:
@@ -1867,6 +1871,85 @@ def in_background(fn, *args):
     return future
 
 
+@st.cache_resource(show_spinner=False)
+def quote_board():
+    """관심종목 실시간 시세를 앱 전체가 같이 쓰는 칠판이에요. 종목마다 마지막으로 받은 시세와 받은 시각을 적어 둬요.
+    표는 칠판에 적힌 값을 바로 보여 주고, 오래된 값은 뒤에서 새로 받아 와요(표가 시세를 기다리지 않게)."""
+    return {"lock": threading.Lock(), "quotes": {}, "busy": set()}
+
+
+def board_put(got):
+    """받은 시세를 칠판에 적어요. 잠깐 못 받은 종목은(10분 안에 받은 값이 있으면) 예전 값을 그대로 둬요."""
+    board = quote_board()
+    now = time.time()
+    with board["lock"]:
+        for key, q in got.items():
+            old = board["quotes"].get(key)
+            if "error" in q and old and "error" not in old[1] and now - old[0] < 600:
+                continue
+            board["quotes"][key] = (now, q)
+
+
+def board_refresh(specs, bucket):
+    """뒤에서 시세를 새로 받아 칠판에 적어요. 같은 일이 이미 돌고 있으면 또 하지 않아요."""
+    board = quote_board()
+    with board["lock"]:
+        if specs in board["busy"]:
+            return
+        board["busy"].add(specs)
+
+    def work():
+        try:
+            board_put(kis_quotes(specs, bucket, background=True))
+        except Exception:
+            pass
+        finally:
+            with board["lock"]:
+                board["busy"].discard(specs)
+
+    in_background(work)
+
+
+def board_quotes(specs, seconds, bucket):
+    """칠판에서 시세를 꺼내요. {키: (받은 시각, 시세)}
+    처음 보는 종목만 기다려서 받고, seconds보다 오래된 값은 일단 그대로 보여 준 뒤 뒤에서 새로 받아요."""
+    board = quote_board()
+    with board["lock"]:
+        have = {f"{k}:{s}": board["quotes"].get(f"{k}:{s}") for k, s in specs}
+    missing = tuple(spec for spec in specs if have[f"{spec[0]}:{spec[1]}"] is None)
+    if missing:
+        try:
+            got = kis_quotes(missing, bucket)
+        except Exception as e:
+            got = {f"{k}:{s}": {"error": str(e)} for k, s in missing}
+        board_put(got)
+        with board["lock"]:
+            have.update({f"{k}:{s}": board["quotes"].get(f"{k}:{s}") for k, s in missing})
+    now = time.time()
+    if any(v is not None and now - v[0] >= seconds for v in have.values()):
+        board_refresh(specs, bucket)
+    return have
+
+
+def board_behind(items, live):
+    """표에 보일 실시간 시세 중 칠판에 없거나 오래된 게 있는지(뒤에서 새로 받는 중이면 표를 곧 다시 그려야 해요)."""
+    if not live:
+        return False
+    board = quote_board()
+    now = time.time()
+    seconds = {market: quote_bucket(market)[0] for market in ("kr", "us")}
+    with board["lock"]:
+        if board["busy"]:
+            return True
+        for it in items:
+            if it["kind"] not in REALTIME_KINDS:
+                continue
+            entry = board["quotes"].get(item_key(it))
+            if entry is None or now - entry[0] >= seconds["us" if it["kind"] == "us" else "kr"]:
+                return True
+    return False
+
+
 def watchlist_quotes(items, live):
     """표에 넣을 시세. 실시간(한국투자증권)을 먼저, 안 되면 지연 시세(야후·일봉)로 채워요.
     (시세, 못 받은 종목의 이유, 실시간 대신 지연 시세로 채운 종목의 이유)"""
@@ -1879,15 +1962,13 @@ def watchlist_quotes(items, live):
         specs = tuple(spec for spec in realtime if (spec[0] == "us") == (market == "us"))
         if not specs:
             continue
-        try:
-            got = kis_quotes(specs, quote_bucket(market))
-        except Exception as e:
-            got = {f"{k}:{s}": {"error": str(e)} for k, s in specs}
-        for key, q in got.items():
+        seconds, bucket = quote_bucket(market)
+        for key, entry in board_quotes(specs, seconds, bucket).items():
+            at, q = entry if entry else (time.time(), {"error": "시세를 받지 못했어요"})
             if "error" in q:
                 errors[key] = realtime_errors[key] = q["error"]
             else:
-                quotes[key] = {**q, "delayed": False}
+                quotes[key] = {**q, "delayed": False, "at": at}
 
     got = {}
     if plain_future is not None:
@@ -1967,8 +2048,6 @@ def kis_debug_text():
     avg = lim.get("secs", 0.0) / calls * 1000 if calls else 0.0
     text = (f"한국투자증권 호출 {calls}번 · 평균 {avg:.0f}ms · 한도 걸림 {lim.get('limited', 0)}번 · "
             f"연결 문제 {lim.get('problems', 0)}번 · 간격 {lim['gap'] * 1000:.0f}ms")
-    if lim.get("floor"):
-        text += f" (한계 {lim['floor'] * 1000:.0f}ms)"
     if lim.get("last_problem"):
         text += f" · 마지막 문제: {lim['last_problem']}"
     return text
@@ -2014,7 +2093,9 @@ def watchlist_table(live):
     note = "종목을 누르면 차트로 넘어가요 · 그룹 이름을 누르면 접혀요"
     if not live:
         note += " · 한국투자증권 키가 없어서 모두 지연 시세예요"
-    st.caption(f"{now_text()} 기준 · {note}")
+    asof = min((q["at"] for q in quotes.values() if q.get("at")), default=None)
+    stamp = datetime.fromtimestamp(asof, KST).strftime("%H:%M:%S") if asof else now_text()
+    st.caption(f"{stamp} 기준 · {note}")
     if debug_on():
         st.caption(f"[속도] 표 시세 {took:.2f}초 · {kis_debug_text()}")
     names = {item_key(it): it["name"] for it in items}
@@ -2043,7 +2124,9 @@ def watchlist_view(live):
         found = search_any(query)
         if found:
             st.button(f"📈 {found['name']} 차트 보기", on_click=open_chart, args=(found,), type="primary")
-    refresh = TABLE_REFRESH_SECONDS if any_market_hours() else None
+    # 장중이거나, 오래된 시세를 뒤에서 새로 받는 중이면 표를 몇 초마다 다시 그려서 새 값을 보여 줘요.
+    busy = any_market_hours() or board_behind(all_items(st.session_state.groups), live)
+    refresh = TABLE_REFRESH_SECONDS if busy else None
     st.fragment(watchlist_table, run_every=refresh)(live)
     st.caption(
         "실시간: 국내주식·코스피·코스닥·미국 주식·ETF(한국투자증권) · "
