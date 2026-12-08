@@ -801,7 +801,7 @@ def kis_http():
     """한국투자증권 서버와의 연결을 열어 두고 다시 써요. 앱 서버(미국)에서 한국까지 매번 새로 연결하면
     호출 한 번에 몇 배의 시간이 들어서, 연결을 붙잡아 두면 시세가 훨씬 빨리 와요."""
     session = requests.Session()
-    adapter = requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=8)
+    adapter = requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=12)
     session.mount("https://", adapter)
     return session
 
@@ -818,29 +818,50 @@ def _kis_wait(limiter):
 
 
 def _kis_ok(limiter):
-    """호출이 잘 될 때: 20번 연속 문제없으면 간격을 15% 줄여요(조금 빨라져요)."""
+    """호출이 잘 될 때: 20번 연속 문제없으면 간격을 15% 줄여요(조금 빨라져요).
+    한도에 걸렸던 빠르기(floor)보다 빨라지지는 않고, 그 기준도 아주 천천히(200번마다 5%) 풀어 줘요."""
     if not limiter or "min_gap" not in limiter:
         return
     with limiter["lock"]:
         limiter["ok"] += 1
+        limiter["ok_total"] = limiter.get("ok_total", 0) + 1
+        if limiter.get("floor") and limiter["ok_total"] % 200 == 0:
+            limiter["floor"] *= 0.95
         if limiter["ok"] >= 20:
             limiter["ok"] = 0
-            limiter["gap"] = max(limiter["min_gap"], limiter["gap"] * 0.85)
+            floor = max(limiter["min_gap"], limiter.get("floor") or 0.0)
+            limiter["gap"] = max(floor, min(limiter["gap"], limiter["gap"] * 0.85))
 
 
 def _kis_cooldown(limiter, seconds):
-    """호출 한도에 걸리면 모두 잠깐 쉬고(다른 호출들도 같이 늦춰요), 앞으로의 간격도 2배로 늘려요."""
+    """호출 한도에 걸리면 모두 잠깐 쉬고(다른 호출들도 같이 늦춰요), 앞으로의 간격도 2배로 늘려요.
+    걸렸던 빠르기는 기억해 두고, 다시 빨라질 때 그보다 조금 느린 데서 멈춰요(계속 걸리지 않게)."""
     if limiter:
         with limiter["lock"]:
             now = time.monotonic()
             limiter["next"] = max(limiter["next"], now + seconds)
+            limiter["limited"] = limiter.get("limited", 0) + 1
             if "max_gap" in limiter:
                 if now - limiter["slowed"] > 1.0:  # 동시에 여러 번 걸려도 한 번만 늦춰요
+                    limiter["floor"] = min(limiter["max_gap"], max(limiter.get("floor") or 0.0, limiter["gap"] * 1.2))
                     limiter["gap"] = min(limiter["max_gap"], limiter["gap"] * 2)
                     limiter["slowed"] = now
                 limiter["ok"] = 0
     else:
         time.sleep(seconds)
+
+
+def _kis_note(limiter, seconds=None, problem=None):
+    """호출 기록(몇 번, 평균 몇 초, 연결 문제)을 남겨요. 주소 끝에 ?debug=1 을 붙이면 표 아래에 보여요."""
+    if not limiter:
+        return
+    with limiter["lock"]:
+        if seconds is not None:
+            limiter["calls"] = limiter.get("calls", 0) + 1
+            limiter["secs"] = limiter.get("secs", 0.0) + seconds
+        if problem:
+            limiter["problems"] = limiter.get("problems", 0) + 1
+            limiter["last_problem"] = problem[:120]
 
 
 def _kis_call(cfg, token, path, tr_id, params):
@@ -856,19 +877,28 @@ def _kis_call(cfg, token, path, tr_id, params):
         "tr_cont": "",
     }
     http = cfg.get("http") or requests  # 열어 둔 연결(kis_http)이 있으면 그걸로
+    limiter = cfg.get("limiter")
     for attempt in range(3):
-        _kis_wait(cfg.get("limiter"))
-        res = http.get(KIS_URL[cfg["env"]] + path, headers=headers, params=params, timeout=10)
+        _kis_wait(limiter)
+        started = time.monotonic()
+        try:
+            res = http.get(KIS_URL[cfg["env"]] + path, headers=headers, params=params, timeout=10)
+        except requests.RequestException as e:  # 열어 둔 연결이 끊겼으면 새로 연결해서 다시 해요
+            _kis_note(limiter, problem=f"{type(e).__name__}: {e}")
+            if attempt < 2:
+                continue
+            raise RuntimeError(f"한국투자증권 연결 문제 ({type(e).__name__})") from None
+        _kis_note(limiter, time.monotonic() - started)
         try:
             body = res.json()
         except ValueError:
             body = {}
         if body.get("rt_cd") == "0":
-            _kis_ok(cfg.get("limiter"))
+            _kis_ok(limiter)
             return body
         msg_cd = body.get("msg_cd", "")
         if msg_cd == "EGW00201":  # 초당 호출 한도 초과
-            _kis_cooldown(cfg.get("limiter"), 1.0 * (attempt + 1))
+            _kis_cooldown(limiter, 0.6 * (attempt + 1))
             continue
         if msg_cd in ("EGW00121", "EGW00123"):  # 토큰이 만료됐거나 잘못됨
             raise KisTokenError(msg_cd)
@@ -1069,7 +1099,8 @@ def _quote_any(cfg, token, kind, sym, known):
 @st.cache_data(ttl=600, max_entries=64, show_spinner=False)
 def kis_quotes(specs, bucket=None):
     """(종류, 심볼) 여러 개의 실시간 시세. {"종류:심볼": 시세 또는 {"error": ...}}
-    국내 ETF는 한 번에 30개씩 받고, 나머지는 4개씩 동시에 받아요. bucket이 같으면 받아 둔 걸 다시 써요(quote_bucket)."""
+    국내 ETF는 한 번에 30개씩 받고, 나머지는 6개씩 동시에 받아요(빠르기는 kis_limiter가 지켜요).
+    bucket이 같으면 받아 둔 걸 다시 써요(quote_bucket)."""
     cfg = kis_config()
     if cfg is None:
         return {f"{k}:{s}": {"error": "한국투자증권 키가 설정되어 있지 않아요"} for k, s in specs}
@@ -1093,7 +1124,7 @@ def kis_quotes(specs, bucket=None):
             except Exception:
                 pass  # 한꺼번에 받기가 안 되면 아래에서 하나씩 받아요
         todo = [] if token_bad else [(k, s) for k, s in specs if f"{k}:{s}" not in results]
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:
             futures = {(k, s): pool.submit(_quote_any, cfg, token, k, s, known) for k, s in todo}
             for (k, s), fut in futures.items():
                 try:
@@ -1922,6 +1953,27 @@ def table_data(groups, quotes, current):
     return {"groups": out, "current": current}
 
 
+def debug_on():
+    """주소 끝에 ?debug=1 을 붙였을 때만 속도 기록을 보여 줘요(평소에는 안 보여요)."""
+    try:
+        return st.query_params.get("debug") == "1"
+    except Exception:
+        return False
+
+
+def kis_debug_text():
+    lim = kis_limiter()
+    calls = lim.get("calls", 0)
+    avg = lim.get("secs", 0.0) / calls * 1000 if calls else 0.0
+    text = (f"한국투자증권 호출 {calls}번 · 평균 {avg:.0f}ms · 한도 걸림 {lim.get('limited', 0)}번 · "
+            f"연결 문제 {lim.get('problems', 0)}번 · 간격 {lim['gap'] * 1000:.0f}ms")
+    if lim.get("floor"):
+        text += f" (한계 {lim['floor'] * 1000:.0f}ms)"
+    if lim.get("last_problem"):
+        text += f" · 마지막 문제: {lim['last_problem']}"
+    return text
+
+
 def pick_from_table():
     """표에서 종목을 누르면 바로 불려요. 시세를 다시 받기 전에 차트로 넘어갈 준비를 해 둬요."""
     ss = st.session_state
@@ -1946,7 +1998,9 @@ def watchlist_table(live):
     if not items:
         st.info("관심종목이 비어 있어요. 위에서 종목을 검색해 차트를 연 뒤 ⭐ 버튼으로 넣어 보세요.")
         return
+    started = time.monotonic()
     quotes, errors, notes = watchlist_quotes(items, live)
+    took = time.monotonic() - started
     current = item_key(ss.current) if ss.current else None
     result = watch_table(data=table_data(ss.groups, quotes, current), key="watch_table", on_pick_change=pick_from_table)
     picked = getattr(result, "pick", None)
@@ -1961,6 +2015,8 @@ def watchlist_table(live):
     if not live:
         note += " · 한국투자증권 키가 없어서 모두 지연 시세예요"
     st.caption(f"{now_text()} 기준 · {note}")
+    if debug_on():
+        st.caption(f"[속도] 표 시세 {took:.2f}초 · {kis_debug_text()}")
     names = {item_key(it): it["name"] for it in items}
     if errors:
         with st.expander(f"시세를 못 받은 종목 {len(errors)}개"):
@@ -2247,6 +2303,7 @@ def chart_view(live):
 
         if live and item["kind"] in REALTIME_KINDS:
             in_background(warm_live_price, item)  # 일봉을 받는 동안 실시간 가격도 같이 받아 둬요
+        started = time.monotonic()
         with st.spinner("시세 불러오는 중..."):
             try:
                 daily, source = load_history(item, live=live)
@@ -2260,6 +2317,8 @@ def chart_view(live):
 
         st.subheader(title_of(item))
         star_buttons(item)
+        if debug_on():
+            st.caption(f"[속도] 일봉 {time.monotonic() - started:.2f}초 · {kis_debug_text()}")
         open_now = market_hours() if item["kind"] in ("kr", "kr_index") else any_market_hours()
         refresh = REFRESH_SECONDS if live and item["kind"] in REALTIME_KINDS and open_now else None
         if refresh:
