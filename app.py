@@ -2053,6 +2053,21 @@ def kis_debug_text():
     return text
 
 
+def quotes_stamp(quotes, now=None):
+    """표 아래 'HH:MM:SS 기준' 시각: 지금 열려 있는 시장의 실시간 시세 중 가장 오래 전에 받은 시각.
+    닫힌 시장 값은 마감 가격이라 안 바뀌니 빼고, 열린 시장이 없으면 지금 시각이에요."""
+    now = now or datetime.now(KST)
+    open_kinds = set()
+    if market_hours(now):
+        open_kinds |= {"kr", "kr_index"}
+    if us_regular_session(now) or us_daytime_session(now):
+        open_kinds.add("us")
+    times = [q["at"] for key, q in quotes.items() if q.get("at") and key.split(":", 1)[0] in open_kinds]
+    if not times:
+        return now.strftime("%H:%M:%S")
+    return datetime.fromtimestamp(min(times), KST).strftime("%H:%M:%S")
+
+
 def pick_from_table():
     """표에서 종목을 누르면 바로 불려요. 시세를 다시 받기 전에 차트로 넘어갈 준비를 해 둬요."""
     ss = st.session_state
@@ -2093,8 +2108,7 @@ def watchlist_table(live):
     note = "종목을 누르면 차트로 넘어가요 · 그룹 이름을 누르면 접혀요"
     if not live:
         note += " · 한국투자증권 키가 없어서 모두 지연 시세예요"
-    asof = min((q["at"] for q in quotes.values() if q.get("at")), default=None)
-    stamp = datetime.fromtimestamp(asof, KST).strftime("%H:%M:%S") if asof else now_text()
+    stamp = quotes_stamp(quotes)
     st.caption(f"{stamp} 기준 · {note}")
     if debug_on():
         st.caption(f"[속도] 표 시세 {took:.2f}초 · {kis_debug_text()}")
