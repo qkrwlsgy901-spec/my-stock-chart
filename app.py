@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import streamlit as st
+from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 
 # 앱이 도는 동안 오른쪽 위에 뜨는 '운동하는 사람' 그림 대신 빙글빙글 도는 동그라미를 보여 줘요.
 # 무거운 라이브러리(pandas·plotly)를 불러오기 전에 먼저 넣어서, 앱이 막 깨어났을 때도 동그라미가 보여요.
@@ -211,6 +212,18 @@ def clean_ohlcv(raw):
 @st.cache_data(ttl=600, show_spinner=False)
 def load_prices(code, market=None):
     """일봉 시세를 받아와요. (표, 데이터 출처)를 돌려줘요. 10분 동안은 다시 받지 않아요."""
+    return download_prices(code, market)
+
+
+@st.cache_data(ttl=60 * 60 * 3, max_entries=200, show_spinner=False)
+def load_prices_long(code, market=None):
+    """실시간 차트용 일봉. 최근 2주는 한국투자증권 일봉으로 덮어쓰니까(merge_live_daily) 3시간 동안 다시 써요.
+    같은 종목을 다시 열 때 10년치를 또 받지 않아서 차트가 빨리 떠요."""
+    return download_prices(code, market)
+
+
+def download_prices(code, market=None):
+    """국내주식 일봉(약 10년)을 네이버 금융(FinanceDataReader)에서, 안 되면 야후 파이낸스에서 받아요."""
     start = (date.today() - timedelta(days=365 * HISTORY_YEARS)).isoformat()
     problems = []
 
@@ -328,11 +341,12 @@ def kr_index_history(code):
     return yahoo_history(yahoo_sym), "yfinance(야후 파이낸스)"
 
 
-def load_history(item):
-    """종목 종류에 맞는 곳에서 일봉을 받아요. (일봉 표, 데이터 출처)"""
+def load_history(item, live=False):
+    """종목 종류에 맞는 곳에서 일봉을 받아요. (일봉 표, 데이터 출처)
+    live: 실시간 차트라서 최근 며칠을 한국투자증권 값으로 덮어쓸 때(국내주식은 더 오래 받아 둔 걸 써요)."""
     kind, sym = item["kind"], item["sym"]
     if kind == "kr":
-        return load_prices(sym, item.get("market"))
+        return (load_prices_long if live else load_prices)(sym, item.get("market"))
     if kind == "kr_index":
         return kr_index_history(sym)
     if kind == "us":
@@ -777,9 +791,19 @@ class KisRateLimitError(RuntimeError):
 
 @st.cache_resource(show_spinner=False)
 def kis_limiter():
-    """한국투자증권 호출 간격을 지켜 주는 장치(앱 전체가 같이 써요). 초당 5건으로 시작해서
-    막힘 없이 잘 되면 조금씩 빨라지고(최대 초당 약 12건), 한도에 걸리면 바로 2배 느려져요."""
-    return {"lock": threading.Lock(), "next": 0.0, "gap": 0.2, "min_gap": 0.08, "max_gap": 1.0, "ok": 0, "slowed": 0.0}
+    """한국투자증권 호출 간격을 지켜 주는 장치(앱 전체가 같이 써요). 한도(실전 초당 20건)보다 넉넉히 낮은
+    초당 약 12건으로 시작해서, 막힘 없이 잘 되면 조금씩 빨라지고(최대 초당 약 16건), 한도에 걸리면 바로 2배 느려져요."""
+    return {"lock": threading.Lock(), "next": 0.0, "gap": 0.08, "min_gap": 0.06, "max_gap": 1.0, "ok": 0, "slowed": 0.0}
+
+
+@st.cache_resource(show_spinner=False)
+def kis_http():
+    """한국투자증권 서버와의 연결을 열어 두고 다시 써요. 앱 서버(미국)에서 한국까지 매번 새로 연결하면
+    호출 한 번에 몇 배의 시간이 들어서, 연결을 붙잡아 두면 시세가 훨씬 빨리 와요."""
+    session = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=8)
+    session.mount("https://", adapter)
+    return session
 
 
 def _kis_wait(limiter):
@@ -831,9 +855,10 @@ def _kis_call(cfg, token, path, tr_id, params):
         "custtype": "P",
         "tr_cont": "",
     }
+    http = cfg.get("http") or requests  # 열어 둔 연결(kis_http)이 있으면 그걸로
     for attempt in range(3):
         _kis_wait(cfg.get("limiter"))
-        res = requests.get(KIS_URL[cfg["env"]] + path, headers=headers, params=params, timeout=10)
+        res = http.get(KIS_URL[cfg["env"]] + path, headers=headers, params=params, timeout=10)
         try:
             body = res.json()
         except ValueError:
@@ -856,7 +881,7 @@ def kis_run(fn, *args):
     cfg = kis_config()
     if cfg is None:
         raise RuntimeError("한국투자증권 키가 설정되어 있지 않아요")
-    cfg = {**cfg, "limiter": kis_limiter()}
+    cfg = {**cfg, "limiter": kis_limiter(), "http": kis_http()}
     for _ in range(2):
         token = kis_token(cfg["env"], cfg["key"], cfg["secret"])
         try:
@@ -1044,11 +1069,11 @@ def _quote_any(cfg, token, kind, sym, known):
 @st.cache_data(ttl=600, max_entries=64, show_spinner=False)
 def kis_quotes(specs, bucket=None):
     """(종류, 심볼) 여러 개의 실시간 시세. {"종류:심볼": 시세 또는 {"error": ...}}
-    국내 ETF는 한 번에 30개씩 받고, 나머지는 3개씩 동시에 받아요. bucket이 같으면 받아 둔 걸 다시 써요(quote_bucket)."""
+    국내 ETF는 한 번에 30개씩 받고, 나머지는 4개씩 동시에 받아요. bucket이 같으면 받아 둔 걸 다시 써요(quote_bucket)."""
     cfg = kis_config()
     if cfg is None:
         return {f"{k}:{s}": {"error": "한국투자증권 키가 설정되어 있지 않아요"} for k, s in specs}
-    cfg = {**cfg, "limiter": kis_limiter()}
+    cfg = {**cfg, "limiter": kis_limiter(), "http": kis_http()}
     known = us_exchange_cache()
     batch = [s for k, s in specs if k == "kr" and s in KR_ETF_CODES]
     results = {}
@@ -1068,7 +1093,7 @@ def kis_quotes(specs, bucket=None):
             except Exception:
                 pass  # 한꺼번에 받기가 안 되면 아래에서 하나씩 받아요
         todo = [] if token_bad else [(k, s) for k, s in specs if f"{k}:{s}" not in results]
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             futures = {(k, s): pool.submit(_quote_any, cfg, token, k, s, known) for k, s in todo}
             for (k, s), fut in futures.items():
                 try:
@@ -1602,9 +1627,9 @@ def sync_watchlist():
     """브라우저에 저장된 관심종목과 마지막 화면을 불러오고, 바뀐 것은 다시 저장해요."""
     ss = st.session_state
     last_out = None
-    if ss.get("last_restored"):  # 되살리기가 끝난 뒤부터만 저장해요(저장된 화면을 덮어쓰지 않게)
+    if ss.get("last_restored") and ss.get("last_seen") is not None:  # 저장된 화면을 읽은 뒤부터만 저장해요(덮어쓰지 않게)
         now = screen_snapshot(ss)
-        if now != ss.get("last_seen"):
+        if now != ss.last_seen:
             last_out = ss.last_seen = now
     result = watchlist_store(
         key="watchlist_store",
@@ -1615,13 +1640,14 @@ def sync_watchlist():
     )
     stored = getattr(result, "stored", None)
     last = getattr(result, "last", None)
-    if last is not None and not ss.get("last_restored"):
-        ss.last_restored = True
+    if last is not None and ss.get("last_seen") is None:  # 브라우저가 처음 알려 준 마지막 화면
         ss.last_seen = last
         if not ss.get("user_moved"):  # 이번에 연 뒤 벌써 다른 종목을 눌렀으면 그대로 둬요
-            for key, value in snapshot_updates(last).items():
+            updates = snapshot_updates(last)
+            for key, value in updates.items():
                 ss[key] = value
-            ss.screen_restored = "current" in snapshot_updates(last)
+            ss.screen_restored = "current" in updates
+        ss.last_restored = True
     if not stored or stored == ss.get("watchlist_applied"):
         return
     ss.watchlist_applied = stored
@@ -1657,7 +1683,7 @@ def sync_watchlist():
 def remember_screen():
     """차트 부분만 다시 그려질 때(봉 단위·기간을 바꿀 때)도 지금 화면을 브라우저에 저장해요."""
     ss = st.session_state
-    if not ss.get("last_restored"):  # 저장된 화면을 아직 못 읽었으면 덮어쓰지 않아요
+    if not ss.get("last_restored") or ss.get("last_seen") is None:  # 저장된 화면을 아직 못 읽었으면 덮어쓰지 않아요
         return
     now = screen_snapshot(ss)
     if now != ss.get("last_seen"):
@@ -1795,11 +1821,29 @@ def search_any(query):
     return options[labels.index(chosen)][0]
 
 
+def in_background(fn, *args):
+    """fn(*args)를 옆에서 따로 돌려요(그동안 다른 시세를 받을 수 있게). 결과는 .result()로 받아요."""
+    ctx = get_script_run_ctx()
+
+    def run():
+        if ctx is not None:
+            add_script_run_ctx(threading.current_thread(), ctx)
+        return fn(*args)
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(run)
+    pool.shutdown(wait=False)
+    return future
+
+
 def watchlist_quotes(items, live):
     """표에 넣을 시세. 실시간(한국투자증권)을 먼저, 안 되면 지연 시세(야후·일봉)로 채워요.
     (시세, 못 받은 종목의 이유, 실시간 대신 지연 시세로 채운 종목의 이유)"""
     quotes, errors, realtime_errors = {}, {}, {}
     realtime = sorted({(it["kind"], it["sym"]) for it in items if live and it["kind"] in REALTIME_KINDS})
+    # 야후 시세(지수·환율·선물·금리)는 한국투자증권 시세를 받는 동안 옆에서 같이 받아요.
+    plain = tuple(sorted({it["sym"] for it in items if it["kind"] == "yahoo" or (it["kind"] == "us" and not live)}))
+    plain_future = in_background(yahoo_quotes, plain) if plain else None
     for market in ("kr", "us"):  # 국내·미국은 장 시간이 달라서 따로 받아요(쉬는 시장은 가끔만 새로)
         specs = tuple(spec for spec in realtime if (spec[0] == "us") == (market == "us"))
         if not specs:
@@ -1814,12 +1858,19 @@ def watchlist_quotes(items, live):
             else:
                 quotes[key] = {**q, "delayed": False}
 
-    yahoo = sorted({it["sym"] for it in items if it["kind"] == "yahoo" or (it["kind"] == "us" and item_key(it) not in quotes)})
-    if yahoo:
+    got = {}
+    if plain_future is not None:
         try:
-            got = yahoo_quotes(tuple(yahoo))
+            got.update(plain_future.result())
         except Exception as e:
-            got = {s: {"error": f"yfinance: {e}"} for s in yahoo}
+            got.update({s: {"error": f"yfinance: {e}"} for s in plain})
+    rest = tuple(sorted({it["sym"] for it in items if it["kind"] == "us" and item_key(it) not in quotes} - set(got)))
+    if rest:  # 실시간을 못 받은 미국 종목은 야후 지연 시세로 채워요
+        try:
+            got.update(yahoo_quotes(rest))
+        except Exception as e:
+            got.update({s: {"error": f"yfinance: {e}"} for s in rest})
+    if got:
         for it in items:
             key = item_key(it)
             if it["kind"] not in ("yahoo", "us") or key in quotes:
@@ -1871,16 +1922,33 @@ def table_data(groups, quotes, current):
     return {"groups": out, "current": current}
 
 
+def pick_from_table():
+    """표에서 종목을 누르면 바로 불려요. 시세를 다시 받기 전에 차트로 넘어갈 준비를 해 둬요."""
+    ss = st.session_state
+    try:
+        picked = ss["watch_table"]["pick"]
+    except Exception:
+        return  # 못 읽으면 표를 그린 뒤 예전 방식으로 처리해요
+    item = find_item(ss.groups, picked) if picked else None
+    if item:
+        ss.current = dict(item)
+        ss.user_moved = True
+        ss.view_next = VIEWS[1]
+        ss.picked_now = True
+
+
 def watchlist_table(live):
     """관심종목 표. 거래 시간에는 이 부분만 몇 초마다 새로 그려요."""
     ss = st.session_state
+    if ss.pop("picked_now", False):  # 종목을 눌렀으면 시세를 또 받지 않고 바로 차트로
+        st.rerun(scope="app")
     items = all_items(ss.groups)
     if not items:
         st.info("관심종목이 비어 있어요. 위에서 종목을 검색해 차트를 연 뒤 ⭐ 버튼으로 넣어 보세요.")
         return
     quotes, errors, notes = watchlist_quotes(items, live)
     current = item_key(ss.current) if ss.current else None
-    result = watch_table(data=table_data(ss.groups, quotes, current), key="watch_table", on_pick_change=lambda: None)
+    result = watch_table(data=table_data(ss.groups, quotes, current), key="watch_table", on_pick_change=pick_from_table)
     picked = getattr(result, "pick", None)
     if picked:
         item = find_item(ss.groups, picked)
@@ -2002,6 +2070,21 @@ def show_cards(item, ind, timeframe, source, peak_label, peak, peak_day, dd_now)
             border=True,
         )
         st.caption(f"최고가 날짜 {peak_day:%Y-%m-%d}")
+
+
+def warm_live_price(item):
+    """차트를 열 때 일봉을 받는 동안 옆에서 실시간 가격을 미리 받아 둬요(아래 show_body가 바로 꺼내 써요)."""
+    kind, sym = item["kind"], item["sym"]
+    try:
+        if kind == "kr":
+            price = kis_price(sym)
+            kis_daily_recent(sym, price["market"])
+        elif kind == "kr_index":
+            kis_index_price(sym)
+        elif kind == "us":
+            kis_us_price(sym)
+    except Exception:
+        pass  # 실패하면 show_body에서 다시 받고 안내해요
 
 
 def show_body(item, daily, source, live, peak_label, params, interactive, cloud=True):
@@ -2153,7 +2236,7 @@ def chart_view(live):
             help="켜면 드래그로 차트를 옮기고 확대할 수 있어요. 폰에서는 꺼 두는 게 화면을 내리기 편해요.",
         )
         if st.button("시세 다시 받기"):
-            for cached in (load_prices, yahoo_history, kr_index_history, yahoo_quotes, kis_quotes,
+            for cached in (load_prices, load_prices_long, yahoo_history, kr_index_history, yahoo_quotes, kis_quotes,
                            kis_price, kis_index_price, kis_us_price, kis_daily_recent, kis_today_minutes):
                 cached.clear()
 
@@ -2162,9 +2245,11 @@ def chart_view(live):
             st.warning("MACD 단기 기간은 장기 기간보다 짧아야 해서 기본값(12, 26)으로 계산했어요.")
             fast, slow = MACD_FAST, MACD_SLOW
 
+        if live and item["kind"] in REALTIME_KINDS:
+            in_background(warm_live_price, item)  # 일봉을 받는 동안 실시간 가격도 같이 받아 둬요
         with st.spinner("시세 불러오는 중..."):
             try:
-                daily, source = load_history(item)
+                daily, source = load_history(item, live=live)
             except Exception as e:
                 st.subheader(title_of(item))
                 st.error(f"{item['name']}({item['sym']}) 시세를 받아오지 못했어요. 코드나 티커를 확인하거나 잠시 뒤 다시 열어 주세요.")
@@ -2183,16 +2268,38 @@ def chart_view(live):
         body(item, daily, source, live, peak_label, (fast, slow, signal), interactive, cloud)
 
 
+def wait_for_saved_screen():
+    """막 열었을 때: 브라우저에 저장된 관심종목·마지막 화면이 올 때까지(보통 1초 안) 시세를 받지 않고 기다려요.
+    기본 화면 시세부터 받기 시작하면 그게 끝날 때까지 저장된 화면으로 못 넘어가서 그만큼 늦게 열려요.
+    브라우저가 저장소를 막아서 답이 안 오면 2초 뒤 기본 화면으로 열어요."""
+    ss = st.session_state
+    if "wait_started" not in ss:
+        ss.wait_started = time.time()
+    started = ss.wait_started
+
+    def give_up_later():
+        if not st.session_state.get("last_restored") and time.time() - started >= 2:
+            st.session_state.last_restored = True
+            st.rerun(scope="app")
+
+    st.caption("불러오는 중…")
+    st.fragment(give_up_later, run_every=1)()
+
+
 def main():
     st.set_page_config(page_title="내 매수 체크 차트", page_icon="📈", layout="centered")
     st.markdown("### 📈 내 매수 체크 차트")  # 폰에서 한 줄에 들어가는 크기
     init_state()
     sync_watchlist()
+    if not st.session_state.get("last_restored"):
+        wait_for_saved_screen()
+        return
     live = kis_config() is not None
 
     ss = st.session_state
     if "view_next" in ss:  # 표에서 종목을 눌렀을 때 차트 화면으로
         ss.view = ss.pop("view_next")
+        ss.pop("picked_now", None)
     view = st.segmented_control("화면", VIEWS, key="view", required=True, label_visibility="collapsed") or VIEWS[0]
     if view == VIEWS[1]:
         chart_view(live)
